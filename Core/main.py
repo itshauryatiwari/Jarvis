@@ -26,7 +26,7 @@ def find_document(name: str):
 
     return result
 
-def search_documents(query: str):
+def search_core(query: str):
     connection = sqlite3.connect(DATABASE_PATH)
 
     results = connection.execute(
@@ -84,7 +84,7 @@ def find_and_read(name: str):
 
 @app.get("/search/{query}")
 def search(query: str):
-    results = search_documents(query)
+    results = search_core(query)
 
     return {
         "query": query,
