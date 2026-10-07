@@ -8,7 +8,6 @@ DATABASE_PATH = Path(__file__).parent / "core.db"
 def get_connection():
     return sqlite3.connect(DATABASE_PATH)
 
-
 def initialize_database():
     connection = get_connection()
 
@@ -24,6 +23,15 @@ def initialize_database():
     """)
 
     connection.execute("""
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    connection.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS content_search
         USING fts5(
             entry_id UNINDEXED,
@@ -34,7 +42,6 @@ def initialize_database():
 
     connection.commit()
     connection.close()
-
 
 def add_entry(
     entry_id,
@@ -161,6 +168,37 @@ def find_entry_by_name(name):
         WHERE name = ?
         """,
         (name,)
+    ).fetchone()
+
+    connection.close()
+
+    return result
+
+def create_project_record(project_id, name, status, created_at):
+    connection = get_connection()
+
+    connection.execute(
+        """
+        INSERT INTO projects
+        (id, name, status, created_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (project_id, name, status, created_at)
+    )
+
+    connection.commit()
+    connection.close()
+
+def get_project(project_id):
+    connection = get_connection()
+
+    result = connection.execute(
+        """
+        SELECT id, name, status, created_at
+        FROM projects
+        WHERE id = ?
+        """,
+        (project_id,)
     ).fetchone()
 
     connection.close()

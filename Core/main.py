@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from datetime import datetime
+
 from fastapi import FastAPI, HTTPException
 
 from index.database import (
@@ -7,7 +9,9 @@ from index.database import (
     index_document,
     get_entry,
     search_index,
-    find_entry_by_name
+    find_entry_by_name,
+    create_project_record,
+    get_project
 )
 
 
@@ -56,6 +60,21 @@ def read_document(document_id: str):
 
 def create_project(name: str):
     project_id = "project_" + name.lower().replace(" ", "_")
+
+    if get_project(project_id) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Project already exists"
+        )
+
+    created_at = datetime.now().isoformat()
+
+    create_project_record(
+        project_id=project_id,
+        name=name,
+        status="active",
+        created_at=created_at
+    )
 
     project_folder = (
         CORE_ROOT
