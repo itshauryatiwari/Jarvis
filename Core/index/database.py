@@ -1,0 +1,142 @@
+import sqlite3
+from pathlib import Path
+
+
+DATABASE_PATH = Path(__file__).parent / "core.db"
+
+
+def get_connection():
+    return sqlite3.connect(DATABASE_PATH)
+
+
+def initialize_database():
+    connection = get_connection()
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS entries (
+            id TEXT PRIMARY KEY,
+            type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            location TEXT NOT NULL,
+            parent_id TEXT,
+            metadata TEXT
+        )
+    """)
+
+    connection.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS content_search
+        USING fts5(
+            entry_id UNINDEXED,
+            name,
+            content
+        )
+    """)
+
+    connection.commit()
+    connection.close()
+
+
+def add_entry(
+    entry_id,
+    entry_type,
+    name,
+    location,
+    parent_id=None,
+    metadata=None
+):
+    connection = get_connection()
+
+    connection.execute(
+        """
+        INSERT OR REPLACE INTO entries
+        (id, type, name, location, parent_id, metadata)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            entry_id,
+            entry_type,
+            name,
+            location,
+            parent_id,
+            metadata
+        )
+    )
+
+    connection.commit()
+    connection.close()
+
+
+def index_document(entry_id, name, content):
+    connection = get_connection()
+
+    connection.execute(
+        "DELETE FROM content_search WHERE entry_id = ?",
+        (entry_id,)
+    )
+
+    connection.execute(
+        """
+        INSERT INTO content_search
+        (entry_id, name, content)
+        VALUES (?, ?, ?)
+        """,
+        (entry_id, name, content)
+    )
+
+    connection.commit()
+    connection.close()
+
+
+def search_entries(query):
+    connection = get_connection()
+
+    results = connection.execute(
+        """
+        SELECT
+            entries.id,
+            entries.type,
+            entries.name,
+            entries.location,
+            entries.parent_id,
+            entries.metadata
+        FROM content_search
+        JOIN entries
+            ON content_search.entry_id = entries.id
+        WHERE content_search MATCH ?
+        """,
+        (query,)
+    ).fetchall()
+
+    connection.close()
+
+    return results
+
+
+if __name__ == "__main__":
+    initialize_database()
+
+    add_entry(
+        entry_id="doc_test_001",
+        entry_type="document",
+        name="Test Document",
+        location="storage/markdown/test.md"
+    )
+
+    test_file = Path(__file__).parent.parent / "storage" / "markdown" / "test.md"
+
+    content = test_file.read_text(encoding="utf-8")
+
+    index_document(
+        entry_id="doc_test_001",
+        name="Test Document",
+        content=content
+    )
+
+    results = search_entries("first")
+
+    print("Search results:")
+
+    for result in results:
+        print(result)
+
+    print("Index initialized and test document registered.")
