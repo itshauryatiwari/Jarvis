@@ -50,6 +50,50 @@ def search_core(query: str):
 
     return results
 
+def read_document(document_id: str):
+    connection = sqlite3.connect(DATABASE_PATH)
+
+    result = connection.execute(
+        """
+        SELECT id, type, name, location
+        FROM entries
+        WHERE id = ?
+        """,
+        (document_id,)
+    ).fetchone()
+
+    connection.close()
+
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found in Core Index"
+        )
+
+    entry_id, entry_type, entry_name, location = result
+
+    file_path = CORE_ROOT / location
+
+    if not file_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="Document exists in Index but could not be found in storage"
+        )
+
+    content = file_path.read_text(encoding="utf-8")
+
+    return {
+        "id": entry_id,
+        "type": entry_type,
+        "name": entry_name,
+        "location": location,
+        "content": content
+    }
+
+@app.get("/read/{document_id}")
+def read(document_id: str):
+    return read_document(document_id)
+
 @app.get("/")
 def root():
     return {"status": "Jarvis Core is running"}
