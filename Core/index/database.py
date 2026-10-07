@@ -111,6 +111,61 @@ def search_entries(query):
 
     return results
 
+def get_entry(entry_id):
+    connection = get_connection()
+
+    result = connection.execute(
+        """
+        SELECT id, type, name, location, parent_id, metadata
+        FROM entries
+        WHERE id = ?
+        """,
+        (entry_id,)
+    ).fetchone()
+
+    connection.close()
+
+    return result
+
+def search_index(query):
+    connection = get_connection()
+
+    results = connection.execute(
+        """
+        SELECT
+            entries.id,
+            entries.type,
+            entries.name,
+            entries.location,
+            entries.parent_id,
+            entries.metadata
+        FROM content_search
+        JOIN entries
+            ON content_search.entry_id = entries.id
+        WHERE content_search MATCH ?
+        """,
+        (query,)
+    ).fetchall()
+
+    connection.close()
+
+    return results
+
+def find_entry_by_name(name):
+    connection = get_connection()
+
+    result = connection.execute(
+        """
+        SELECT id, type, name, location
+        FROM entries
+        WHERE name = ?
+        """,
+        (name,)
+    ).fetchone()
+
+    connection.close()
+
+    return result
 
 if __name__ == "__main__":
     initialize_database()
