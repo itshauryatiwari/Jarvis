@@ -5,43 +5,49 @@ from pathlib import Path
 DATABASE_PATH = Path(__file__).parent / "core.db"
 
 
+class InvalidSearchQuery(ValueError):
+    """Raised when an FTS5 MATCH expression has invalid query syntax."""
+
+
 def get_connection():
     return sqlite3.connect(DATABASE_PATH)
 
 def initialize_database():
     connection = get_connection()
 
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS entries (
-            id TEXT PRIMARY KEY,
-            type TEXT NOT NULL,
-            name TEXT NOT NULL,
-            location TEXT NOT NULL,
-            parent_id TEXT,
-            metadata TEXT
-        )
-    """)
+    try:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS entries (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                location TEXT NOT NULL,
+                parent_id TEXT,
+                metadata TEXT
+            )
+        """)
 
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS projects (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            status TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
 
-    connection.execute("""
-        CREATE VIRTUAL TABLE IF NOT EXISTS content_search
-        USING fts5(
-            entry_id UNINDEXED,
-            name,
-            content
-        )
-    """)
+        connection.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS content_search
+            USING fts5(
+                entry_id UNINDEXED,
+                name,
+                content
+            )
+        """)
 
-    connection.commit()
-    connection.close()
+        connection.commit()
+    finally:
+        connection.close()
 
 def add_entry(
     entry_id,
@@ -94,29 +100,41 @@ def index_document(entry_id, name, content):
     connection.close()
 
 
-def search_entries(query):
+def _execute_search(query):
     connection = get_connection()
 
-    results = connection.execute(
-        """
-        SELECT
-            entries.id,
-            entries.type,
-            entries.name,
-            entries.location,
-            entries.parent_id,
-            entries.metadata
-        FROM content_search
-        JOIN entries
-            ON content_search.entry_id = entries.id
-        WHERE content_search MATCH ?
-        """,
-        (query,)
-    ).fetchall()
+    try:
+        return connection.execute(
+            """
+            SELECT
+                entries.id,
+                entries.type,
+                entries.name,
+                entries.location,
+                entries.parent_id,
+                entries.metadata
+            FROM content_search
+            JOIN entries
+                ON content_search.entry_id = entries.id
+            WHERE content_search MATCH ?
+            """,
+            (query,)
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        error_message = str(exc).lower()
+        if (
+            error_message.startswith("fts5: syntax error")
+            or error_message in ("fts5: unterminated string", "unterminated string")
+        ):
+            raise InvalidSearchQuery("Invalid FTS5 search query") from exc
+        raise
+    finally:
+        connection.close()
 
-    connection.close()
 
-    return results
+def search_entries(query):
+    return _execute_search(query)
+
 
 def get_entry(entry_id):
     connection = get_connection()
@@ -135,28 +153,7 @@ def get_entry(entry_id):
     return result
 
 def search_index(query):
-    connection = get_connection()
-
-    results = connection.execute(
-        """
-        SELECT
-            entries.id,
-            entries.type,
-            entries.name,
-            entries.location,
-            entries.parent_id,
-            entries.metadata
-        FROM content_search
-        JOIN entries
-            ON content_search.entry_id = entries.id
-        WHERE content_search MATCH ?
-        """,
-        (query,)
-    ).fetchall()
-
-    connection.close()
-
-    return results
+    return _execute_search(query)
 
 def find_entry_by_name(name):
     connection = get_connection()

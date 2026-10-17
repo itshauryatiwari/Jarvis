@@ -1,0 +1,63 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+import index.database as database
+import main
+
+
+class SearchQueryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp_directory = tempfile.TemporaryDirectory()
+        cls.original_database_path = database.DATABASE_PATH
+        database.DATABASE_PATH = Path(cls.temp_directory.name) / "test-core.db"
+        database.initialize_database()
+        database.add_entry(
+            entry_id="test_doc_001",
+            entry_type="document",
+            name="Alpha Guide",
+            location="storage/alpha.md",
+        )
+        database.index_document(
+            entry_id="test_doc_001",
+            name="Alpha Guide",
+            content="alpha guide content",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        database.DATABASE_PATH = cls.original_database_path
+        cls.temp_directory.cleanup()
+
+    def test_normal_search_still_returns_matching_entry(self):
+        response = main.search("alpha")
+
+        self.assertEqual(response["query"], "alpha")
+        self.assertEqual([entry["id"] for entry in response["results"]], ["test_doc_001"])
+
+    def test_malformed_fts_query_becomes_http_400(self):
+        with self.assertRaises(HTTPException) as raised:
+            main.search('"')
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.detail, "Invalid search query syntax")
+
+    def test_unrelated_database_error_is_not_converted_to_http_400(self):
+        with patch.object(
+            database,
+            "get_connection",
+            side_effect=lambda: sqlite3.connect(":memory:"),
+        ):
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                main.search("alpha")
+
+        self.assertIn("no such table", str(raised.exception).lower())
+
+
+if __name__ == "__main__":
+    unittest.main()

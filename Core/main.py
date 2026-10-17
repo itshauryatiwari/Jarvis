@@ -2,20 +2,30 @@ from pathlib import Path
 
 from datetime import datetime
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException
 
 from index.database import (
+    InvalidSearchQuery,
     add_entry,
     index_document,
     get_entry,
     search_index,
     find_entry_by_name,
     create_project_record,
-    get_project
+    get_project,
+    initialize_database
 )
 
 
-app = FastAPI(title="Jarvis Core")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    initialize_database()
+    yield
+
+
+app = FastAPI(title="Jarvis Core", lifespan=lifespan)
 
 CORE_ROOT = Path(__file__).parent
 
@@ -146,7 +156,13 @@ def find_and_read(name: str):
 
 @app.get("/search/{query}")
 def search(query: str):
-    results = search_core(query)
+    try:
+        results = search_core(query)
+    except InvalidSearchQuery as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid search query syntax"
+        ) from exc
 
     return {
         "query": query,
