@@ -6,15 +6,15 @@ from contextlib import asynccontextmanager
 import sqlite3
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from index.database import (
     InvalidSearchQuery,
-    add_entry,
-    index_document,
     get_entry,
     search_index,
     find_entry_by_name,
-    create_project_record,
+    create_project_bundle,
     get_project,
     initialize_database
 )
@@ -29,6 +29,14 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
 
 CORE_ROOT = Path(__file__).parent
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error_handler(_request, _exc):
+    return JSONResponse(
+        status_code=400,
+        content={"detail": "Invalid request parameters"},
+    )
 
 
 def find_document(name: str):
@@ -124,15 +132,25 @@ def read_document(document_id: str):
 
     entry_id, entry_type, entry_name, location, parent_id, metadata = result
 
-    file_path = CORE_ROOT / location
+    file_path = _resolve_document_path(location)
 
-    if not file_path.exists():
+    try:
+        if not file_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="Document exists in Index but could not be found in storage"
+            )
+        content = file_path.read_text(encoding="utf-8")
+    except PermissionError:
+        raise HTTPException(
+            status_code=403,
+            detail="Access to this document is forbidden",
+        ) from None
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
         raise HTTPException(
             status_code=404,
             detail="Document exists in Index but could not be found in storage"
-        )
-
-    content = file_path.read_text(encoding="utf-8")
+        ) from None
 
     return {
         "id": entry_id,
@@ -141,6 +159,66 @@ def read_document(document_id: str):
         "location": location,
         "content": content
     }
+
+
+def _resolve_document_path(location: str) -> Path:
+    forbidden_detail = "Access to this document path is forbidden"
+    if not isinstance(location, str) or not location:
+        raise HTTPException(status_code=403, detail=forbidden_detail)
+
+    path_parts = location.replace("\\", "/").split("/")
+    if ".." in path_parts:
+        raise HTTPException(status_code=403, detail=forbidden_detail)
+
+    try:
+        core_root = CORE_ROOT.resolve()
+        stored_path = Path(location)
+        if not stored_path.is_absolute() and (stored_path.drive or stored_path.root):
+            raise HTTPException(status_code=403, detail=forbidden_detail)
+
+        candidate = stored_path if stored_path.is_absolute() else core_root / stored_path
+        resolved_path = candidate.resolve()
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=403, detail=forbidden_detail) from None
+
+    if not resolved_path.is_relative_to(core_root):
+        raise HTTPException(status_code=403, detail=forbidden_detail)
+
+    return resolved_path
+
+
+def _cleanup_project_attempt_files(
+    context_file: Path,
+    context_file_created: bool,
+    created_directories: list[Path],
+) -> None:
+    cleanup_errors = []
+
+    if context_file_created:
+        try:
+            context_file.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            cleanup_errors.append(exc)
+
+    for directory in reversed(created_directories):
+        try:
+            directory.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            try:
+                if directory.is_dir() and any(directory.iterdir()):
+                    continue
+            except OSError:
+                pass
+            cleanup_errors.append(exc)
+
+    if cleanup_errors:
+        raise RuntimeError("Project creation rollback was incomplete") from cleanup_errors[0]
 
 
 def create_project(name: str):
@@ -154,7 +232,17 @@ def create_project(name: str):
 
     projects_root = CORE_ROOT / "storage" / "projects"
     project_folder = projects_root / name.replace(" ", "_")
-    if not project_folder.resolve().is_relative_to(projects_root.resolve()):
+    try:
+        project_path_is_contained = project_folder.resolve().is_relative_to(
+            projects_root.resolve()
+        )
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(
+            status_code=409,
+            detail="Project storage path is unavailable",
+        ) from None
+
+    if not project_path_is_contained:
         raise HTTPException(
             status_code=400,
             detail="Project name resolves outside the project storage directory",
@@ -166,60 +254,90 @@ def create_project(name: str):
             detail="Project storage path already exists",
         )
 
-    created_at = datetime.now().isoformat()
+    context_file = project_folder / "context.md"
+    created_directories = []
+    context_file_created = False
 
     try:
-        create_project_record(
+        for directory in (CORE_ROOT, CORE_ROOT / "storage", projects_root):
+            try:
+                directory.mkdir()
+            except FileExistsError:
+                if not directory.is_dir():
+                    raise NotADirectoryError("Project storage parent is not a directory")
+            else:
+                created_directories.append(directory)
+
+        try:
+            project_folder.mkdir(exist_ok=False)
+        except FileExistsError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Project storage path already exists",
+            ) from exc
+        created_directories.append(project_folder)
+
+        try:
+            with context_file.open("x", encoding="utf-8") as context_stream:
+                context_file_created = True
+                context_stream.write(f"# {name}\n\nProject context goes here.\n")
+        except FileExistsError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Project context file already exists",
+            ) from exc
+        context_content = context_file.read_text(encoding="utf-8")
+
+        relative_location = context_file.relative_to(CORE_ROOT)
+        location = str(relative_location).replace("\\", "/")
+        create_project_bundle(
             project_id=project_id,
             name=name,
             status="active",
-            created_at=created_at
+            created_at=datetime.now().isoformat(),
+            location=location,
+            content=context_content,
         )
-    except sqlite3.IntegrityError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="Project already exists or its ID is already in use",
-        ) from exc
 
-    try:
-        project_folder.mkdir(parents=True, exist_ok=False)
-    except FileExistsError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="Project storage path already exists",
-        ) from exc
+    except BaseException as exc:
+        try:
+            _cleanup_project_attempt_files(
+                context_file,
+                context_file_created,
+                created_directories,
+            )
+        except RuntimeError as rollback_error:
+            raise RuntimeError(
+                "Project creation failed and filesystem rollback was incomplete"
+            ) from rollback_error
 
-    context_file = project_folder / "context.md"
+        if isinstance(exc, HTTPException):
+            raise
+        if isinstance(exc, (sqlite3.IntegrityError, FileExistsError)):
+            detail = (
+                "Project already exists or its ID is already in use"
+                if isinstance(exc, sqlite3.IntegrityError)
+                else "Project storage path already exists"
+            )
+            raise HTTPException(status_code=409, detail=detail) from exc
+        if isinstance(exc, PermissionError):
+            raise HTTPException(
+                status_code=403,
+                detail="Project storage is not accessible",
+            ) from None
+        if isinstance(exc, (FileNotFoundError, IsADirectoryError, NotADirectoryError)):
+            raise HTTPException(
+                status_code=409,
+                detail="Project storage path is unavailable",
+            ) from None
 
-    try:
-        with context_file.open("x", encoding="utf-8") as context_stream:
-            context_stream.write(f"# {name}\n\nProject context goes here.\n")
-    except FileExistsError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail="Project context file already exists",
-        ) from exc
-
-    relative_location = context_file.relative_to(CORE_ROOT)
-
-    add_entry(
-        entry_id=project_id,
-        entry_type="project",
-        name=name,
-        location=str(relative_location).replace("\\", "/")
-    )
-
-    index_document(
-        entry_id=project_id,
-        name=name,
-        content=context_file.read_text(encoding="utf-8")
-    )
+        raise
 
     return {
         "id": project_id,
         "type": "project",
         "name": name,
-        "location": str(relative_location).replace("\\", "/")
+        "location": location,
     }
 
 

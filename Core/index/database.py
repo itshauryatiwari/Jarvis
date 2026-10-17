@@ -186,6 +186,54 @@ def create_project_record(project_id, name, status, created_at):
     connection.commit()
     connection.close()
 
+
+def create_project_bundle(project_id, name, status, created_at, location, content):
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing_queries = (
+            "SELECT 1 FROM projects WHERE id = ? LIMIT 1",
+            "SELECT 1 FROM entries WHERE id = ? LIMIT 1",
+            "SELECT 1 FROM content_search WHERE entry_id = ? LIMIT 1",
+        )
+        if any(
+            connection.execute(query, (project_id,)).fetchone() is not None
+            for query in existing_queries
+        ):
+            raise sqlite3.IntegrityError("Project ID is already in use")
+
+        connection.execute(
+            """
+            INSERT INTO projects (id, name, status, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (project_id, name, status, created_at),
+        )
+        connection.execute(
+            """
+            INSERT INTO entries
+                (id, type, name, location, parent_id, metadata)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (project_id, "project", name, location, None, None),
+        )
+        connection.execute(
+            """
+            INSERT INTO content_search (entry_id, name, content)
+            VALUES (?, ?, ?)
+            """,
+            (project_id, name, content),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def get_project(project_id):
     connection = get_connection()
 
