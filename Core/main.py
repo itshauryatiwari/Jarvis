@@ -3,6 +3,7 @@ from pathlib import Path
 from datetime import datetime
 
 from contextlib import asynccontextmanager
+import sqlite3
 
 from fastapi import FastAPI, HTTPException
 
@@ -38,6 +39,80 @@ def search_core(query: str):
     return search_index(query)
 
 
+def _validated_project_id(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="Project name cannot be empty")
+
+    if len(name) > 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Project name must be 100 characters or fewer",
+        )
+
+    if name != name.strip() or name.endswith(".") or ".." in name:
+        raise HTTPException(
+            status_code=400,
+            detail="Project name cannot have boundary whitespace or traversal dots",
+        )
+
+    if any(
+        not character.isprintable() or character in '<>:"/\\|?*'
+        for character in name
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Project name contains a path separator or invalid filesystem character",
+        )
+
+    if not any(character.isalnum() for character in name):
+        raise HTTPException(
+            status_code=400,
+            detail="Project name must contain at least one letter or number",
+        )
+
+    reserved_names = {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    }
+    reserved_basename = name.split(".", 1)[0].rstrip(" .").upper()
+    if reserved_basename in reserved_names:
+        raise HTTPException(
+            status_code=400,
+            detail="Project name is reserved by Windows",
+        )
+
+    slug_characters = []
+    pending_separator = False
+    for character in name.lower():
+        if character.isalnum():
+            if pending_separator and slug_characters and slug_characters[-1] not in "_-":
+                slug_characters.append("_")
+            slug_characters.append(character)
+            pending_separator = False
+        elif character in "_-":
+            if slug_characters and not pending_separator:
+                slug_characters.append(character)
+            pending_separator = True
+        else:
+            pending_separator = True
+
+    slug = "".join(slug_characters).strip("_-")
+    if (
+        not slug
+        or not slug[0].isalnum()
+        or not slug[-1].isalnum()
+        or any(not (character.isalnum() or character in "_-") for character in slug)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Project name does not produce a valid project ID",
+        )
+
+    return "project_" + slug
+
+
 def read_document(document_id: str):
     result = get_entry(document_id)
 
@@ -69,39 +144,61 @@ def read_document(document_id: str):
 
 
 def create_project(name: str):
-    project_id = "project_" + name.lower().replace(" ", "_")
+    project_id = _validated_project_id(name)
 
-    if get_project(project_id) is not None:
+    if get_project(project_id) is not None or get_entry(project_id) is not None:
         raise HTTPException(
             status_code=409,
-            detail="Project already exists"
+            detail="Project already exists or its ID is already in use"
+        )
+
+    projects_root = CORE_ROOT / "storage" / "projects"
+    project_folder = projects_root / name.replace(" ", "_")
+    if not project_folder.resolve().is_relative_to(projects_root.resolve()):
+        raise HTTPException(
+            status_code=400,
+            detail="Project name resolves outside the project storage directory",
+        )
+
+    if project_folder.exists() or project_folder.is_symlink():
+        raise HTTPException(
+            status_code=409,
+            detail="Project storage path already exists",
         )
 
     created_at = datetime.now().isoformat()
 
-    create_project_record(
-        project_id=project_id,
-        name=name,
-        status="active",
-        created_at=created_at
-    )
+    try:
+        create_project_record(
+            project_id=project_id,
+            name=name,
+            status="active",
+            created_at=created_at
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Project already exists or its ID is already in use",
+        ) from exc
 
-    project_folder = (
-        CORE_ROOT
-        / "storage"
-        / "projects"
-        / name.replace(" ", "_")
-    )
-
-    project_folder.mkdir(parents=True, exist_ok=True)
+    try:
+        project_folder.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Project storage path already exists",
+        ) from exc
 
     context_file = project_folder / "context.md"
 
-    if not context_file.exists():
-        context_file.write_text(
-            f"# {name}\n\nProject context goes here.\n",
-            encoding="utf-8"
-        )
+    try:
+        with context_file.open("x", encoding="utf-8") as context_stream:
+            context_stream.write(f"# {name}\n\nProject context goes here.\n")
+    except FileExistsError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Project context file already exists",
+        ) from exc
 
     relative_location = context_file.relative_to(CORE_ROOT)
 
