@@ -14,9 +14,14 @@ class DatabaseInitializationTests(unittest.IsolatedAsyncioTestCase):
         self.database_path_patch = patch.object(
             database, "DATABASE_PATH", self.database_path
         )
+        self.core_root_path_patch = patch.object(
+            main, "CORE_ROOT", Path(self.temp_directory.name) / "core"
+        )
         self.database_path_patch.start()
+        self.core_root_path_patch.start()
 
     def tearDown(self):
+        self.core_root_path_patch.stop()
         self.database_path_patch.stop()
         self.temp_directory.cleanup()
 

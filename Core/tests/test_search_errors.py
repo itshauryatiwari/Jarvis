@@ -15,7 +15,10 @@ class SearchQueryTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp_directory = tempfile.TemporaryDirectory()
         cls.original_database_path = database.DATABASE_PATH
+        cls.original_core_root = main.CORE_ROOT
         database.DATABASE_PATH = Path(cls.temp_directory.name) / "test-core.db"
+        main.CORE_ROOT = Path(cls.temp_directory.name) / "core"
+        main.CORE_ROOT.mkdir()
         database.initialize_database()
         database.add_entry(
             entry_id="test_doc_001",
@@ -32,6 +35,7 @@ class SearchQueryTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         database.DATABASE_PATH = cls.original_database_path
+        main.CORE_ROOT = cls.original_core_root
         cls.temp_directory.cleanup()
 
     def test_normal_search_still_returns_matching_entry(self):
