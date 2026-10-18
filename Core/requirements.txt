@@ -1,0 +1,3 @@
+# Direct runtime dependencies; versions match the project's configured environment.
+fastapi==0.142.2
+uvicorn==0.54.0
