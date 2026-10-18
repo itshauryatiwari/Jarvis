@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import sqlite3
 
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -16,7 +17,8 @@ from index.database import (
     find_entry_by_name,
     create_project_bundle,
     get_project,
-    initialize_database
+    initialize_database,
+    update_indexed_document,
 )
 
 

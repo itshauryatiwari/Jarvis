@@ -99,6 +99,41 @@ def index_document(entry_id, name, content):
     connection.commit()
     connection.close()
 
+def update_indexed_document(entry_id, name, content):
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing = connection.execute(
+            "SELECT 1 FROM entries WHERE id = ?",
+            (entry_id,)
+        ).fetchone()
+
+        if existing is None:
+            raise ValueError("Document is not registered in the Core Index")
+
+        connection.execute(
+            "DELETE FROM content_search WHERE entry_id = ?",
+            (entry_id,)
+        )
+
+        connection.execute(
+            """
+            INSERT INTO content_search (entry_id, name, content)
+            VALUES (?, ?, ?)
+            """,
+            (entry_id, name, content)
+        )
+
+        connection.commit()
+
+    except BaseException:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
 
 def _execute_search(query):
     connection = get_connection()

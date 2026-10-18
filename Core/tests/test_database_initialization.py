@@ -109,6 +109,41 @@ class DatabaseInitializationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(self.database_path.is_file())
                 self.assert_required_schema()
 
+    async def test_update_indexed_document_replaces_searchable_content(self):
+        database.initialize_database()
+
+        connection = database.get_connection()
+        try:
+            connection.execute(
+                """
+                INSERT INTO entries (id, type, name, location)
+                VALUES (?, ?, ?, ?)
+                """,
+                ("project_test", "project", "Test Project", "storage/test.md"),
+            )
+            connection.execute(
+                """
+                INSERT INTO content_search (entry_id, name, content)
+                VALUES (?, ?, ?)
+                """,
+                ("project_test", "Test Project", "old searchable phrase"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        database.update_indexed_document(
+            "project_test",
+            "Test Project",
+            "new searchable phrase",
+        )
+
+        old_results = database.search_index("old")
+        new_results = database.search_index("new")
+
+        self.assertEqual(old_results, [])
+        self.assertEqual(len(new_results), 1)
+        self.assertEqual(new_results[0][0], "project_test")
 
 if __name__ == "__main__":
     unittest.main()
