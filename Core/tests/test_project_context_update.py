@@ -1,0 +1,90 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import HTTPException
+
+import index.database as database
+import main
+
+
+class ProjectContextUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        temporary_root = Path(self.temporary_directory.name)
+        self.core_root = temporary_root / "core"
+        self.core_root.mkdir()
+
+        self.database_path_patch = patch.object(
+            database, "DATABASE_PATH", temporary_root / "test-core.db"
+        )
+        self.core_root_patch = patch.object(main, "CORE_ROOT", self.core_root)
+        self.database_path_patch.start()
+        self.core_root_patch.start()
+        database.initialize_database()
+
+        self.project = main.create_project("Context Test")
+        self.context_file = self.core_root / self.project["location"]
+
+    def tearDown(self):
+        self.core_root_patch.stop()
+        self.database_path_patch.stop()
+        self.temporary_directory.cleanup()
+
+    def test_update_changes_markdown_and_search_index(self):
+        old_phrase = "old_context_phrase"
+        new_phrase = "new_context_phrase"
+
+        self.context_file.write_text(old_phrase, encoding="utf-8")
+        database.update_indexed_document(
+            self.project["id"], self.project["name"], old_phrase
+        )
+
+        result = main.update_project_context(self.project["id"], new_phrase)
+
+        self.assertEqual(self.context_file.read_text(encoding="utf-8"), new_phrase)
+        self.assertEqual(result["content"], new_phrase)
+        self.assertEqual(database.search_index(old_phrase), [])
+        self.assertEqual(
+            database.search_index(new_phrase)[0][0], self.project["id"]
+        )
+
+    def test_empty_context_is_rejected(self):
+        with self.assertRaises(HTTPException) as raised:
+            main.update_project_context(self.project["id"], "   ")
+
+        self.assertEqual(raised.exception.status_code, 400)
+
+    def test_missing_project_is_rejected(self):
+        with self.assertRaises(HTTPException) as raised:
+            main.update_project_context("project_missing", "some context")
+
+        self.assertEqual(raised.exception.status_code, 404)
+
+    def test_index_failure_restores_original_markdown(self):
+        original_content = "original_context_phrase"
+        self.context_file.write_text(original_content, encoding="utf-8")
+        database.update_indexed_document(
+            self.project["id"], self.project["name"], original_content
+        )
+
+        with patch.object(
+            main,
+            "update_indexed_document",
+            side_effect=RuntimeError("simulated index failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                main.update_project_context(
+                    self.project["id"], "replacement_context_phrase"
+                )
+
+        self.assertEqual(
+            self.context_file.read_text(encoding="utf-8"), original_content
+        )
+        self.assertEqual(len(database.search_index(original_content)), 1)
+        self.assertEqual(database.search_index("replacement_context_phrase"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

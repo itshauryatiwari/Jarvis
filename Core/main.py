@@ -27,7 +27,8 @@ async def lifespan(_app: FastAPI):
     initialize_database()
     yield
 
-
+class ProjectContextUpdate(BaseModel):
+    content: str
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
 
 CORE_ROOT = Path(__file__).parent
@@ -162,6 +163,63 @@ def read_document(document_id: str):
         "content": content
     }
 
+def update_project_context(project_id: str, content: str):
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Project context content cannot be empty",
+        )
+
+    result = get_entry(project_id)
+
+    if result is None or result[1] != "project":
+        raise HTTPException(
+            status_code=404,
+            detail="Project not found in Core Index",
+        )
+
+    entry_id, entry_type, entry_name, location, parent_id, metadata = result
+    file_path = _resolve_document_path(location)
+
+    try:
+        if not file_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="Project context file could not be found in storage",
+            )
+
+        old_content = file_path.read_text(encoding="utf-8")
+
+        # Write to a temporary file first, so the original remains safe.
+        temporary_path = file_path.with_name(file_path.name + ".tmp")
+        temporary_path.write_text(content, encoding="utf-8")
+        temporary_path.replace(file_path)
+
+    except PermissionError:
+        raise HTTPException(
+            status_code=403,
+            detail="Access to this project context is forbidden",
+        ) from None
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        raise HTTPException(
+            status_code=404,
+            detail="Project context file could not be found in storage",
+        ) from None
+
+    try:
+        update_indexed_document(entry_id, entry_name, content)
+    except Exception:
+        # Restore the original Markdown if updating the Index fails.
+        file_path.write_text(old_content, encoding="utf-8")
+        raise
+
+    return {
+        "id": entry_id,
+        "type": entry_type,
+        "name": entry_name,
+        "location": location,
+        "content": content,
+    }
 
 def _resolve_document_path(location: str) -> Path:
     forbidden_detail = "Access to this document path is forbidden"
@@ -352,6 +410,12 @@ def root():
 def create_project_endpoint(name: str):
     return create_project(name)
 
+@app.put("/projects/{project_id}/context")
+def update_project_context_endpoint(
+    project_id: str,
+    request: ProjectContextUpdate,
+):
+    return update_project_context(project_id, request.content)
 
 @app.get("/read/{document_id}")
 def read(document_id: str):
