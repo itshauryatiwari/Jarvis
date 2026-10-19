@@ -1,5 +1,5 @@
 from pathlib import Path
-
+import tempfile
 from datetime import datetime
 
 from contextlib import asynccontextmanager
@@ -32,6 +32,35 @@ class ProjectContextUpdate(BaseModel):
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
 
 CORE_ROOT = Path(__file__).parent
+
+def _atomic_write_text(file_path: Path, content: str) -> None:
+    """Write text through a unique temporary file in the same directory."""
+    temporary_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=file_path.parent,
+            prefix=f".{file_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(content)
+            temporary_file.flush()
+
+        # Same-directory replacement is atomic on supported local filesystems.
+        temporary_path.replace(file_path)
+        temporary_path = None
+
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                # Preserve the original error if cleanup also fails.
+                pass
 
 
 @app.exception_handler(RequestValidationError)
@@ -190,11 +219,6 @@ def update_project_context(project_id: str, content: str):
 
         old_content = file_path.read_text(encoding="utf-8")
 
-        # Write to a temporary file first, so the original remains safe.
-        temporary_path = file_path.with_name(file_path.name + ".tmp")
-        temporary_path.write_text(content, encoding="utf-8")
-        temporary_path.replace(file_path)
-
     except PermissionError:
         raise HTTPException(
             status_code=403,
@@ -206,12 +230,34 @@ def update_project_context(project_id: str, content: str):
             detail="Project context file could not be found in storage",
         ) from None
 
+    # Replace the Markdown file safely before updating the search index.
+    try:
+        _atomic_write_text(file_path, content)
+    except PermissionError:
+        raise HTTPException(
+            status_code=403,
+            detail="Access to this project context is forbidden",
+        ) from None
+    except OSError:
+        raise HTTPException(
+            status_code=500,
+            detail="Project context could not be written to storage",
+        ) from None
+
     try:
         update_indexed_document(entry_id, entry_name, content)
-    except Exception:
-        # Restore the original Markdown if updating the Index fails.
-        file_path.write_text(old_content, encoding="utf-8")
-        raise
+
+    except Exception as index_error:
+        # The index update failed, so attempt to restore the original Markdown.
+        try:
+            _atomic_write_text(file_path, old_content)
+        except Exception as rollback_error:
+            raise RuntimeError(
+                "Index update failed and Markdown rollback also failed. "
+                "The project context file and search index may be inconsistent."
+            ) from rollback_error
+
+        raise index_error
 
     return {
         "id": entry_id,
