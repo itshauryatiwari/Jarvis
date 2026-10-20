@@ -1,12 +1,13 @@
 from pathlib import Path
 import tempfile
 from datetime import datetime
+from uuid import uuid4
 
 from contextlib import asynccontextmanager
 import sqlite3
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -18,7 +19,11 @@ from index.database import (
     create_project_bundle,
     get_project,
     initialize_database,
+    TaskIdConflictError,
+    TaskProjectNotFoundError,
     update_indexed_document,
+    create_task_record,
+    get_tasks_for_project,
 )
 
 
@@ -29,6 +34,22 @@ async def lifespan(_app: FastAPI):
 
 class ProjectContextUpdate(BaseModel):
     content: str
+
+
+class TaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(max_length=200)
+    description: str = Field(default="", max_length=10000)
+
+    @field_validator("name")
+    @classmethod
+    def name_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Task name cannot be empty")
+        return value
+
+
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
 
 CORE_ROOT = Path(__file__).parent
@@ -455,6 +476,81 @@ def root():
 @app.post("/projects")
 def create_project_endpoint(name: str):
     return create_project(name)
+
+
+def create_task(project_id: str, request: TaskCreateRequest):
+    if not isinstance(project_id, str) or not project_id.strip():
+        raise HTTPException(status_code=400, detail="Project ID cannot be empty")
+
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    task_id = f"task_{uuid4().hex}"
+    timestamp = datetime.now().isoformat()
+
+    try:
+        create_task_record(
+            task_id=task_id,
+            project_id=project_id,
+            name=request.name,
+            description=request.description,
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+    except TaskProjectNotFoundError:
+        # Recheck occurs inside the transaction to cover a project removed
+        # between the API precheck and insertion.
+        raise HTTPException(status_code=404, detail="Project not found") from None
+    except TaskIdConflictError:
+        raise HTTPException(
+            status_code=409,
+            detail="Generated task ID is already in use",
+        ) from None
+
+    return {
+        "id": task_id,
+        "type": "task",
+        "project_id": project_id,
+        "name": request.name,
+        "description": request.description,
+        "status": "pending",
+        "created_at": timestamp,
+        "updated_at": timestamp,
+    }
+
+
+@app.post("/projects/{project_id}/tasks")
+def create_task_endpoint(project_id: str, request: TaskCreateRequest):
+    return create_task(project_id, request)
+
+
+def list_project_tasks(project_id: str):
+    if not isinstance(project_id, str) or not project_id.strip():
+        raise HTTPException(status_code=400, detail="Project ID cannot be empty")
+
+    task_rows = get_tasks_for_project(project_id)
+    if task_rows is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    return [
+        {
+            "id": task[0],
+            "project_id": task[1],
+            "name": task[2],
+            "description": task[3],
+            "status": task[4],
+            "created_at": task[5],
+            "updated_at": task[6],
+        }
+        for task in task_rows
+    ]
+
+
+@app.get("/projects/{project_id}/tasks")
+def list_project_tasks_endpoint(project_id: str):
+    return list_project_tasks(project_id)
+
 
 @app.put("/projects/{project_id}/context")
 def update_project_context_endpoint(

@@ -4,13 +4,25 @@ from pathlib import Path
 
 DATABASE_PATH = Path(__file__).parent / "core.db"
 
+TASK_STATUSES = ("pending", "in_progress", "blocked", "completed")
+
 
 class InvalidSearchQuery(ValueError):
     """Raised when an FTS5 MATCH expression has invalid query syntax."""
 
 
+class TaskProjectNotFoundError(LookupError):
+    """Raised when a task references a project that does not exist."""
+
+
+class TaskIdConflictError(ValueError):
+    """Raised when a generated task ID is already in use."""
+
+
 def get_connection():
-    return sqlite3.connect(DATABASE_PATH)
+    connection = sqlite3.connect(DATABASE_PATH)
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
 
 def initialize_database():
     connection = get_connection()
@@ -34,6 +46,25 @@ def initialize_database():
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL
             )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+                project_id TEXT NOT NULL,
+                name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                description TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'in_progress', 'blocked', 'completed')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tasks_project_id
+            ON tasks(project_id)
         """)
 
         connection.execute("""
@@ -265,6 +296,68 @@ def create_project_bundle(project_id, name, status, created_at, location, conten
     except BaseException:
         connection.rollback()
         raise
+    finally:
+        connection.close()
+
+
+def create_task_record(task_id, project_id, name, description, created_at, updated_at):
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        project_exists = connection.execute(
+            "SELECT 1 FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if project_exists is None:
+            raise TaskProjectNotFoundError(project_id)
+
+        task_id_exists = connection.execute(
+            "SELECT 1 FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if task_id_exists is not None:
+            raise TaskIdConflictError(task_id)
+
+        connection.execute(
+            """
+            INSERT INTO tasks
+                (id, project_id, name, description, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (task_id, project_id, name, description, created_at, updated_at),
+        )
+        connection.commit()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def get_tasks_for_project(project_id):
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN")
+
+        project_exists = connection.execute(
+            "SELECT 1 FROM projects WHERE id = ?",
+            (project_id,),
+        ).fetchone()
+        if project_exists is None:
+            return None
+
+        return connection.execute(
+            """
+            SELECT id, project_id, name, description, status, created_at, updated_at
+            FROM tasks
+            WHERE project_id = ?
+            ORDER BY created_at, id
+            """,
+            (project_id,),
+        ).fetchall()
     finally:
         connection.close()
 
