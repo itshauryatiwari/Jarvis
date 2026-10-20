@@ -45,7 +45,14 @@ class TaskCreateRequest(BaseModel):
 
     name: str = Field(max_length=200)
     description: str = Field(default="", max_length=10000)
-    parent_task_id: str | None = None
+    parent_task_id: str | None = Field(default=None, min_length=1)
+
+    @field_validator("parent_task_id")
+    @classmethod
+    def parent_id_must_not_be_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Parent task ID cannot be empty")
+        return value
 
     @field_validator("name")
     @classmethod

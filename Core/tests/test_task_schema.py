@@ -22,57 +22,148 @@ class TaskSchemaTests(unittest.TestCase):
         self.database_path_patch.stop()
         self.temporary_directory.cleanup()
 
-def test_task_table_has_expected_fields_and_project_index(self):
-    connection = database.get_connection()
-    try:
-        columns = [
-            row[1]
-            for row in connection.execute("PRAGMA table_info(tasks)")
-        ]
-        index_names = {
-            row[1]
-            for row in connection.execute("PRAGMA index_list(tasks)")
-        }
-        foreign_keys = list(
-            connection.execute("PRAGMA foreign_key_list(tasks)")
+    def test_old_database_migrates_without_losing_existing_tasks(self):
+        connection = database.get_connection()
+        try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("DROP TABLE tasks")
+            connection.execute("""
+                CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY NOT NULL
+                        CHECK (length(trim(id)) > 0),
+                    project_id TEXT NOT NULL,
+                    name TEXT NOT NULL
+                        CHECK (length(trim(name)) > 0),
+                    description TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN (
+                            'pending', 'in_progress',
+                            'blocked', 'completed'
+                        )),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (project_id)
+                        REFERENCES projects(id) ON DELETE RESTRICT
+                )
+            """)
+            connection.execute("""
+                INSERT INTO projects (id, name, status, created_at)
+                VALUES (?, ?, ?, ?)
+            """, (
+                "migration_project",
+                "Migration Project",
+                "active",
+                "2026-10-19T00:00:00",
+            ))
+            connection.execute("""
+                INSERT INTO tasks (
+                    id, project_id, name, description, status,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                "migration_task",
+                "migration_project",
+                "Existing task",
+                "Must survive migration",
+                "in_progress",
+                "2026-10-19T10:00:00",
+                "2026-10-19T10:30:00",
+            ))
+            connection.commit()
+        finally:
+            connection.close()
+
+        database.initialize_database()
+
+        connection = database.get_connection()
+        try:
+            columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(tasks)"
+                )
+            }
+            self.assertIn("parent_task_id", columns)
+
+            task = connection.execute("""
+                SELECT id, project_id, name, description, status,
+                       parent_task_id
+                FROM tasks WHERE id = ?
+            """, ("migration_task",)).fetchone()
+
+            self.assertEqual(
+                task,
+                (
+                    "migration_task",
+                    "migration_project",
+                    "Existing task",
+                    "Must survive migration",
+                    "in_progress",
+                    None,
+                ),
+            )
+
+            indexes = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA index_list(tasks)"
+                )
+            }
+            self.assertIn("idx_tasks_parent_task_id", indexes)
+        finally:
+            connection.close()
+
+    def test_task_table_has_expected_fields_and_project_index(self):
+        connection = database.get_connection()
+        try:
+            columns = [
+                row[1]
+                for row in connection.execute("PRAGMA table_info(tasks)")
+            ]
+            index_names = {
+                row[1]
+                for row in connection.execute("PRAGMA index_list(tasks)")
+            }
+            foreign_keys = list(
+                connection.execute("PRAGMA foreign_key_list(tasks)")
+            )
+        finally:
+            connection.close()
+
+        self.assertEqual(
+            columns,
+            [
+                "id",
+                "project_id",
+                "parent_task_id",
+                "name",
+                "description",
+                "status",
+                "created_at",
+                "updated_at",
+            ],
         )
-    finally:
-        connection.close()
+        self.assertIn("idx_tasks_project_id", index_names)
+        self.assertIn("idx_tasks_parent_task_id", index_names)
 
-    self.assertEqual(
-        columns,
-        [
-            "id",
-            "project_id",
-            "parent_task_id",
-            "name",
-            "description",
-            "status",
-            "created_at",
-            "updated_at",
-        ],
-    )
-    self.assertIn("idx_tasks_project_id", index_names)
-    self.assertIn("idx_tasks_parent_task_id", index_names)
+        self.assertEqual(len(foreign_keys), 2)
+        foreign_keys_by_column = {row[3]: row for row in foreign_keys}
 
-    self.assertEqual(len(foreign_keys), 2)
-    foreign_keys_by_column = {row[3]: row for row in foreign_keys}
+        project_fk = foreign_keys_by_column["project_id"]
+        self.assertEqual(project_fk[2], "projects")
+        self.assertEqual(project_fk[4], "id")
+        self.assertEqual(project_fk[6].upper(), "RESTRICT")
 
-    project_fk = foreign_keys_by_column["project_id"]
-    self.assertEqual(project_fk[2], "projects")
-    self.assertEqual(project_fk[4], "id")
-    self.assertEqual(project_fk[6].upper(), "RESTRICT")
+        parent_fk = foreign_keys_by_column["parent_task_id"]
+        self.assertEqual(parent_fk[2], "tasks")
+        self.assertEqual(parent_fk[4], "id")
+        self.assertEqual(parent_fk[6].upper(), "RESTRICT")
 
-    parent_fk = foreign_keys_by_column["parent_task_id"]
-    self.assertEqual(parent_fk[2], "tasks")
-    self.assertEqual(parent_fk[4], "id")
-    self.assertEqual(parent_fk[6].upper(), "RESTRICT")
-
-    self.assertEqual(
-        database.TASK_STATUSES,
-        ("pending", "in_progress", "blocked", "completed"),
-    )
-
+        self.assertEqual(
+            database.TASK_STATUSES,
+            ("pending", "in_progress", "blocked", "completed"),
+        )
 
     def test_tasks_require_an_existing_project_and_an_allowed_status(self):
         connection = database.get_connection()
@@ -85,12 +176,18 @@ def test_task_table_has_expected_fields_and_project_index(self):
                 INSERT INTO projects (id, name, status, created_at)
                 VALUES (?, ?, ?, ?)
                 """,
-                ("project_tasks", "Task Project", "active", "2026-10-19T00:00:00"),
+                (
+                    "project_tasks",
+                    "Task Project",
+                    "active",
+                    "2026-10-19T00:00:00",
+                ),
             )
             connection.execute(
                 """
                 INSERT INTO tasks
-                    (id, project_id, name, description, status, created_at, updated_at)
+                    (id, project_id, name, description, status,
+                     created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -111,7 +208,12 @@ def test_task_table_has_expected_fields_and_project_index(self):
             ).fetchone()
             self.assertEqual(
                 saved_task,
-                ("task_stable_001", "project_tasks", "Review schema", "in_progress"),
+                (
+                    "task_stable_001",
+                    "project_tasks",
+                    "Review schema",
+                    "in_progress",
+                ),
             )
 
             with self.assertRaises(sqlite3.IntegrityError):
@@ -227,13 +329,17 @@ def test_task_table_has_expected_fields_and_project_index(self):
             )
             self.assertEqual(
                 connection.execute(
-                    "SELECT entry_id FROM content_search WHERE content_search MATCH ?",
+                    "SELECT entry_id FROM content_search "
+                    "WHERE content_search MATCH ?",
                     ("existing",),
                 ).fetchall(),
                 [("project_existing",)],
             )
             self.assertEqual(
-                connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0
+                connection.execute(
+                    "SELECT COUNT(*) FROM tasks"
+                ).fetchone()[0],
+                0,
             )
         finally:
             connection.close()
