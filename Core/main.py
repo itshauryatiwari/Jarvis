@@ -22,6 +22,8 @@ from index.database import (
     initialize_database,
     TaskIdConflictError,
     TaskProjectNotFoundError,
+    TaskParentNotFoundError,
+    TaskParentProjectMismatchError,
     update_indexed_document,
     create_task_record,
     get_tasks_for_project,
@@ -43,6 +45,7 @@ class TaskCreateRequest(BaseModel):
 
     name: str = Field(max_length=200)
     description: str = Field(default="", max_length=10000)
+    parent_task_id: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -503,6 +506,7 @@ def create_task(project_id: str, request: TaskCreateRequest):
             project_id=project_id,
             name=request.name,
             description=request.description,
+            parent_task_id=request.parent_task_id,
             created_at=timestamp,
             updated_at=timestamp,
         )
@@ -510,22 +514,25 @@ def create_task(project_id: str, request: TaskCreateRequest):
         # Recheck occurs inside the transaction to cover a project removed
         # between the API precheck and insertion.
         raise HTTPException(status_code=404, detail="Project not found") from None
+    except TaskParentNotFoundError:
+        raise HTTPException(
+            status_code=404,
+            detail="Parent task not found",
+        ) from None
+    except TaskParentProjectMismatchError:
+        raise HTTPException(
+            status_code=400,
+            detail="Parent task must belong to the same project",
+        ) from None
     except TaskIdConflictError:
         raise HTTPException(
             status_code=409,
             detail="Generated task ID is already in use",
         ) from None
 
-    return {
-        "id": task_id,
-        "type": "task",
-        "project_id": project_id,
-        "name": request.name,
-        "description": request.description,
-        "status": "pending",
-        "created_at": timestamp,
-        "updated_at": timestamp,
-    }
+    tasks = list_project_tasks(project_id)
+    created_task = next(task for task in tasks if task["id"] == task_id)
+    return created_task
 
 
 @app.post("/projects/{project_id}/tasks")
@@ -541,6 +548,34 @@ def list_project_tasks(project_id: str):
     if task_rows is None:
         raise HTTPException(status_code=404, detail="Project not found")
 
+    parents = {task[0]: task[7] for task in task_rows}
+
+    def get_level(task_id):
+        level = 0
+        current_id = task_id
+        visited = set()
+
+        while parents.get(current_id) is not None:
+            if current_id in visited:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Task hierarchy contains a cycle",
+                )
+
+            visited.add(current_id)
+            parent_id = parents[current_id]
+
+            if parent_id not in parents:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Task hierarchy contains an invalid parent",
+                )
+
+            level += 1
+            current_id = parent_id
+
+        return level
+
     return [
         {
             "id": task[0],
@@ -550,6 +585,8 @@ def list_project_tasks(project_id: str):
             "status": task[4],
             "created_at": task[5],
             "updated_at": task[6],
+            "parent_task_id": task[7],
+            "level": get_level(task[0]),
         }
         for task in task_rows
     ]
@@ -572,15 +609,12 @@ def update_task_status(task_id: str, request: TaskStatusUpdateRequest):
     if updated_task is None:
         raise HTTPException(status_code=404, detail="Task not found")
 
-    return {
-        "id": updated_task[0],
-        "project_id": updated_task[1],
-        "name": updated_task[2],
-        "description": updated_task[3],
-        "status": updated_task[4],
-        "created_at": updated_task[5],
-        "updated_at": updated_task[6],
-    }
+    tasks = list_project_tasks(updated_task[1])
+    updated_task_response = next(
+        task for task in tasks if task["id"] == task_id
+    )
+
+    return updated_task_response
 
 
 @app.put("/tasks/{task_id}/status")

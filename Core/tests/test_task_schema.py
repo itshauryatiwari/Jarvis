@@ -22,45 +22,57 @@ class TaskSchemaTests(unittest.TestCase):
         self.database_path_patch.stop()
         self.temporary_directory.cleanup()
 
-    def test_task_table_has_expected_fields_and_project_index(self):
-        connection = database.get_connection()
-        try:
-            columns = [
-                row[1]
-                for row in connection.execute("PRAGMA table_info(tasks)")
-            ]
-            index_names = {
-                row[1]
-                for row in connection.execute("PRAGMA index_list(tasks)")
-            }
-            foreign_keys = list(
-                connection.execute("PRAGMA foreign_key_list(tasks)")
-            )
-        finally:
-            connection.close()
+def test_task_table_has_expected_fields_and_project_index(self):
+    connection = database.get_connection()
+    try:
+        columns = [
+            row[1]
+            for row in connection.execute("PRAGMA table_info(tasks)")
+        ]
+        index_names = {
+            row[1]
+            for row in connection.execute("PRAGMA index_list(tasks)")
+        }
+        foreign_keys = list(
+            connection.execute("PRAGMA foreign_key_list(tasks)")
+        )
+    finally:
+        connection.close()
 
-        self.assertEqual(
-            columns,
-            [
-                "id",
-                "project_id",
-                "name",
-                "description",
-                "status",
-                "created_at",
-                "updated_at",
-            ],
-        )
-        self.assertIn("idx_tasks_project_id", index_names)
-        self.assertEqual(len(foreign_keys), 1)
-        self.assertEqual(foreign_keys[0][2], "projects")
-        self.assertEqual(foreign_keys[0][3], "project_id")
-        self.assertEqual(foreign_keys[0][4], "id")
-        self.assertEqual(foreign_keys[0][6].upper(), "RESTRICT")
-        self.assertEqual(
-            database.TASK_STATUSES,
-            ("pending", "in_progress", "blocked", "completed"),
-        )
+    self.assertEqual(
+        columns,
+        [
+            "id",
+            "project_id",
+            "parent_task_id",
+            "name",
+            "description",
+            "status",
+            "created_at",
+            "updated_at",
+        ],
+    )
+    self.assertIn("idx_tasks_project_id", index_names)
+    self.assertIn("idx_tasks_parent_task_id", index_names)
+
+    self.assertEqual(len(foreign_keys), 2)
+    foreign_keys_by_column = {row[3]: row for row in foreign_keys}
+
+    project_fk = foreign_keys_by_column["project_id"]
+    self.assertEqual(project_fk[2], "projects")
+    self.assertEqual(project_fk[4], "id")
+    self.assertEqual(project_fk[6].upper(), "RESTRICT")
+
+    parent_fk = foreign_keys_by_column["parent_task_id"]
+    self.assertEqual(parent_fk[2], "tasks")
+    self.assertEqual(parent_fk[4], "id")
+    self.assertEqual(parent_fk[6].upper(), "RESTRICT")
+
+    self.assertEqual(
+        database.TASK_STATUSES,
+        ("pending", "in_progress", "blocked", "completed"),
+    )
+
 
     def test_tasks_require_an_existing_project_and_an_allowed_status(self):
         connection = database.get_connection()

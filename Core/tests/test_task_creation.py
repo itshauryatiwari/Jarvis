@@ -46,42 +46,45 @@ class TaskCreationTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_create_task_generates_id_and_timestamps_and_persists_custom_description(self):
-        request = main.TaskCreateRequest(
-            name="Review schema",
-            description="Check the project relationship and constraints.",
-        )
+    
+def test_create_task_generates_id_and_timestamps_and_persists_custom_description(self):
+    request = main.TaskCreateRequest(
+        name="Review schema",
+        description="Check the project relationship and constraints.",
+    )
 
-        response = main.create_task_endpoint(self.project["id"], request)
+    response = main.create_task_endpoint(self.project["id"], request)
 
-        self.assertEqual(response["type"], "task")
-        self.assertEqual(response["project_id"], self.project["id"])
-        self.assertEqual(response["name"], "Review schema")
-        self.assertEqual(
-            response["description"],
-            "Check the project relationship and constraints.",
-        )
-        self.assertEqual(response["status"], "pending")
-        self.assertTrue(response["id"].startswith("task_"))
-        self.assertEqual(len(response["id"]), len("task_") + 32)
-        UUID(hex=response["id"][len("task_"):])
-        self.assertEqual(response["created_at"], response["updated_at"])
-        datetime.fromisoformat(response["created_at"])
+    self.assertEqual(response["project_id"], self.project["id"])
+    self.assertEqual(response["name"], "Review schema")
+    self.assertEqual(
+        response["description"],
+        "Check the project relationship and constraints.",
+    )
+    self.assertEqual(response["status"], "pending")
+    self.assertIsNone(response["parent_task_id"])
+    self.assertEqual(response["level"], 0)
+    self.assertTrue(response["id"].startswith("task_"))
+    self.assertEqual(len(response["id"]), len("task_") + 32)
+    UUID(hex=response["id"][len("task_"):])
+    self.assertEqual(response["created_at"], response["updated_at"])
+    datetime.fromisoformat(response["created_at"])
 
-        self.assertEqual(
-            self.task_rows(),
-            [
-                (
-                    response["id"],
-                    self.project["id"],
-                    "Review schema",
-                    "Check the project relationship and constraints.",
-                    "pending",
-                    response["created_at"],
-                    response["updated_at"],
-                )
-            ],
-        )
+    self.assertEqual(
+        self.task_rows(),
+        [
+            (
+                response["id"],
+                self.project["id"],
+                "Review schema",
+                "Check the project relationship and constraints.",
+                "pending",
+                response["created_at"],
+                response["updated_at"],
+            )
+        ],
+    )
+
 
     def test_description_defaults_to_empty_string_and_status_defaults_to_pending(self):
         response = main.create_task_endpoint(

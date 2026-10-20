@@ -14,6 +14,12 @@ class InvalidSearchQuery(ValueError):
 class TaskProjectNotFoundError(LookupError):
     """Raised when a task references a project that does not exist."""
 
+class TaskParentNotFoundError(LookupError):
+    """Raised when a parent task does not exist."""
+
+
+class TaskParentProjectMismatchError(ValueError):
+    """Raised when a parent task belongs to a different project."""
 
 class TaskIdConflictError(ValueError):
     """Raised when a generated task ID is already in use."""
@@ -52,13 +58,15 @@ def initialize_database():
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
                 project_id TEXT NOT NULL,
+                parent_task_id TEXT DEFAULT NULL,
                 name TEXT NOT NULL CHECK (length(trim(name)) > 0),
                 description TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending'
                     CHECK (status IN ('pending', 'in_progress', 'blocked', 'completed')),
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE RESTRICT,
+                FOREIGN KEY (parent_task_id) REFERENCES tasks(id) ON DELETE RESTRICT
             )
         """)
 
@@ -75,7 +83,23 @@ def initialize_database():
                 content
             )
         """)
+                # Safely migrate existing databases to support nested tasks.
+        task_columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(tasks)").fetchall()
+        }
 
+        if "parent_task_id" not in task_columns:
+            connection.execute("""
+                ALTER TABLE tasks
+                ADD COLUMN parent_task_id TEXT
+                    REFERENCES tasks(id) ON DELETE RESTRICT
+            """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_tasks_parent_task_id
+            ON tasks(parent_task_id)
+        """)
         connection.commit()
     finally:
         connection.close()
@@ -300,7 +324,15 @@ def create_project_bundle(project_id, name, status, created_at, location, conten
         connection.close()
 
 
-def create_task_record(task_id, project_id, name, description, created_at, updated_at):
+def create_task_record(
+    task_id,
+    project_id,
+    name,
+    description,
+    created_at,
+    updated_at,
+    parent_task_id=None,
+):
     connection = get_connection()
 
     try:
@@ -312,7 +344,17 @@ def create_task_record(task_id, project_id, name, description, created_at, updat
         ).fetchone()
         if project_exists is None:
             raise TaskProjectNotFoundError(project_id)
+        if parent_task_id is not None:
+            parent_task = connection.execute(
+                "SELECT project_id FROM tasks WHERE id = ?",
+                (parent_task_id,),
+            ).fetchone()
 
+            if parent_task is None:
+                raise TaskParentNotFoundError(parent_task_id)
+
+            if parent_task[0] != project_id:
+                raise TaskParentProjectMismatchError(parent_task_id)
         task_id_exists = connection.execute(
             "SELECT 1 FROM tasks WHERE id = ?",
             (task_id,),
@@ -323,10 +365,18 @@ def create_task_record(task_id, project_id, name, description, created_at, updat
         connection.execute(
             """
             INSERT INTO tasks
-                (id, project_id, name, description, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+                (id, project_id, parent_task_id, name, description, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
             """,
-            (task_id, project_id, name, description, created_at, updated_at),
+            (
+                task_id,
+                project_id,
+                parent_task_id,
+                name,
+                description,
+                created_at,
+                updated_at,
+            ),
         )
         connection.commit()
     except BaseException:
@@ -351,7 +401,7 @@ def get_tasks_for_project(project_id):
 
         return connection.execute(
             """
-            SELECT id, project_id, name, description, status, created_at, updated_at
+            SELECT id, project_id, name, description, status, created_at, updated_at, parent_task_id
             FROM tasks
             WHERE project_id = ?
             ORDER BY created_at, id
@@ -382,22 +432,26 @@ def update_task_status_record(task_id, status, updated_at):
             "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
             (status, updated_at, task_id),
         )
+
         updated_task = connection.execute(
             """
-            SELECT id, project_id, name, description, status, created_at, updated_at
+            SELECT
+                id, project_id, name, description, status,
+                created_at, updated_at, parent_task_id
             FROM tasks
             WHERE id = ?
             """,
             (task_id,),
         ).fetchone()
+
         connection.commit()
         return updated_task
+
     except BaseException:
         connection.rollback()
         raise
     finally:
         connection.close()
-
 
 def get_project(project_id):
     connection = get_connection()

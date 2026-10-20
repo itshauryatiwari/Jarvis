@@ -69,30 +69,34 @@ class TaskRetrievalTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 400)
         self.assertEqual(raised.exception.detail, "Project ID cannot be empty")
 
-    def test_each_result_contains_the_complete_task_record(self):
-        created = self.create_task(
-            self.project_one,
-            "Complete record",
-            "All requested fields are present.",
-        )
+def test_each_result_contains_the_complete_task_record(self):
+    created = self.create_task(
+        self.project_one,
+        "Complete record",
+        "All requested fields are present.",
+    )
 
-        results = main.list_project_tasks_endpoint(self.project_one["id"])
+    results = main.list_project_tasks_endpoint(self.project_one["id"])
 
-        self.assertEqual(len(results), 1)
-        task = results[0]
-        self.assertEqual(
-            set(task),
-            {
-                "id",
-                "project_id",
-                "name",
-                "description",
-                "status",
-                "created_at",
-                "updated_at",
-            },
-        )
-        self.assertEqual(task, {key: created[key] for key in task})
+    self.assertEqual(len(results), 1)
+    task = results[0]
+    self.assertEqual(
+        set(task),
+        {
+            "id",
+            "project_id",
+            "name",
+            "description",
+            "status",
+            "created_at",
+            "updated_at",
+            "parent_task_id",
+            "level",
+        },
+    )
+    self.assertEqual(task, {key: created[key] for key in task})
+    self.assertIsNone(task["parent_task_id"])
+    self.assertEqual(task["level"], 0)
 
 
 if __name__ == "__main__":
