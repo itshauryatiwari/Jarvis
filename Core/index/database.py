@@ -362,6 +362,43 @@ def get_tasks_for_project(project_id):
         connection.close()
 
 
+def update_task_status_record(task_id, status, updated_at):
+    if not isinstance(status, str) or status not in TASK_STATUSES:
+        raise ValueError("Invalid task status")
+
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        task_exists = connection.execute(
+            "SELECT 1 FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if task_exists is None:
+            return None
+
+        connection.execute(
+            "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+            (status, updated_at, task_id),
+        )
+        updated_task = connection.execute(
+            """
+            SELECT id, project_id, name, description, status, created_at, updated_at
+            FROM tasks
+            WHERE id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        connection.commit()
+        return updated_task
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
 def get_project(project_id):
     connection = get_connection()
 

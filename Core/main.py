@@ -2,6 +2,7 @@ from pathlib import Path
 import tempfile
 from datetime import datetime
 from uuid import uuid4
+from typing import Literal
 
 from contextlib import asynccontextmanager
 import sqlite3
@@ -24,6 +25,7 @@ from index.database import (
     update_indexed_document,
     create_task_record,
     get_tasks_for_project,
+    update_task_status_record,
 )
 
 
@@ -48,6 +50,12 @@ class TaskCreateRequest(BaseModel):
         if not value.strip():
             raise ValueError("Task name cannot be empty")
         return value
+
+
+class TaskStatusUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pending", "in_progress", "blocked", "completed"]
 
 
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
@@ -550,6 +558,34 @@ def list_project_tasks(project_id: str):
 @app.get("/projects/{project_id}/tasks")
 def list_project_tasks_endpoint(project_id: str):
     return list_project_tasks(project_id)
+
+
+def update_task_status(task_id: str, request: TaskStatusUpdateRequest):
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise HTTPException(status_code=400, detail="Task ID cannot be empty")
+
+    updated_task = update_task_status_record(
+        task_id=task_id,
+        status=request.status,
+        updated_at=datetime.now().isoformat(),
+    )
+    if updated_task is None:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    return {
+        "id": updated_task[0],
+        "project_id": updated_task[1],
+        "name": updated_task[2],
+        "description": updated_task[3],
+        "status": updated_task[4],
+        "created_at": updated_task[5],
+        "updated_at": updated_task[6],
+    }
+
+
+@app.put("/tasks/{task_id}/status")
+def update_task_status_endpoint(task_id: str, request: TaskStatusUpdateRequest):
+    return update_task_status(task_id, request)
 
 
 @app.put("/projects/{project_id}/context")
