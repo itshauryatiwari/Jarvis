@@ -128,6 +128,20 @@ class TaskCreationTests(unittest.TestCase):
 
         self.assertEqual(self.task_rows(), [])
 
+    def test_blank_parent_task_ids_are_rejected_before_database_write(self):
+        for parent_task_id in ("", "   ", "\t"):
+            with self.subTest(parent_task_id=repr(parent_task_id)):
+                with self.assertRaises(ValidationError):
+                    main.TaskCreateRequest(
+                        name="Child task",
+                        parent_task_id=parent_task_id,
+                    )
+
+        # None remains valid for a top-level task.
+        request = main.TaskCreateRequest(name="Top-level task")
+        self.assertIsNone(request.parent_task_id)
+        self.assertEqual(self.task_rows(), [])
+
     def test_generated_task_id_collision_returns_409_without_replacing_existing_task(self):
         fixed_id = UUID("12345678123456781234567812345678")
         with patch.object(main, "uuid4", return_value=fixed_id):
