@@ -23,12 +23,17 @@ class ApiErrorTests(unittest.TestCase):
             database, "DATABASE_PATH", temporary_root / "test-core.db"
         )
         self.core_root_patch = patch.object(main, "CORE_ROOT", self.core_root)
+        self.storage_root_patch = patch.object(
+            main, "CORE_STORAGE_ROOT", temporary_root / "CoreStorage"
+        )
         self.database_path_patch.start()
         self.core_root_patch.start()
+        self.storage_root_patch.start()
         database.initialize_database()
 
     def tearDown(self):
         self.core_root_patch.stop()
+        self.storage_root_patch.stop()
         self.database_path_patch.stop()
         self.temporary_directory.cleanup()
 
@@ -53,7 +58,7 @@ class ApiErrorTests(unittest.TestCase):
         self.assertEqual(response["id"], "project_route_project")
         self.assertEqual(response["type"], "project")
         self.assertEqual(response["name"], "Route Project")
-        self.assertTrue((self.core_root / response["location"]).is_file())
+        self.assertTrue((main.CORE_STORAGE_ROOT / response["location"]).is_file())
 
     def test_read_and_find_missing_documents_return_404(self):
         for route_call in (main.read, main.find_and_read):
@@ -75,7 +80,7 @@ class ApiErrorTests(unittest.TestCase):
         )
 
     def test_document_read_permission_error_returns_generic_403(self):
-        document_path = self.core_root / "storage" / "markdown" / "denied.md"
+        document_path = main.CORE_STORAGE_ROOT / "storage" / "markdown" / "denied.md"
         document_path.parent.mkdir(parents=True)
         document_path.write_text("temporary test content", encoding="utf-8")
         self.add_document("denied_document", "storage/markdown/denied.md")
@@ -89,12 +94,20 @@ class ApiErrorTests(unittest.TestCase):
         self.assertNotIn(str(self.core_root), raised.exception.detail)
 
     def test_project_storage_permission_error_returns_403_without_database_record(self):
-        with patch.object(Path, "mkdir", side_effect=PermissionError):
+        original_mkdir = Path.mkdir
+
+        def deny_core_storage_root(path, *args, **kwargs):
+            if path == main.CORE_STORAGE_ROOT:
+                raise PermissionError("simulated CoreStorage permission denial")
+            return original_mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", new=deny_core_storage_root):
             with self.assertRaises(HTTPException) as raised:
                 main.create_project_endpoint("Blocked Project")
 
         self.assertEqual(raised.exception.status_code, 403)
         self.assertEqual(raised.exception.detail, "Project storage is not accessible")
+        self.assertTrue(database.DATABASE_PATH.is_file())
         self.assertIsNone(database.get_project("project_blocked_project"))
 
     def test_request_validation_uses_consistent_400_response(self):

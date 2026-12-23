@@ -1,8 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-
-DATABASE_PATH = Path(__file__).parent / "core.db"
+from storage_config import DATABASE_PATH, MARKDOWN_DIRECTORY
 
 TASK_STATUSES = ("pending", "in_progress", "blocked", "completed")
 
@@ -26,6 +25,7 @@ class TaskIdConflictError(ValueError):
 
 
 def get_connection():
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH)
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
@@ -479,7 +479,7 @@ if __name__ == "__main__":
         location="storage/markdown/test.md"
     )
 
-    test_file = Path(__file__).parent.parent / "storage" / "markdown" / "test.md"
+    test_file = MARKDOWN_DIRECTORY / "test.md"
 
     content = test_file.read_text(encoding="utf-8")
 

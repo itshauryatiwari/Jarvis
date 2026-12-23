@@ -19,15 +19,20 @@ class DocumentPathSecurityTests(unittest.TestCase):
             database, "DATABASE_PATH", self.temporary_root / "test-core.db"
         )
         self.core_root_patch = patch.object(main, "CORE_ROOT", self.core_root)
+        self.storage_root_patch = patch.object(
+            main, "CORE_STORAGE_ROOT", self.temporary_root / "CoreStorage"
+        )
         self.database_path_patch.start()
         self.core_root_patch.start()
+        self.storage_root_patch.start()
         database.initialize_database()
-        (self.core_root / "storage" / "markdown").mkdir(parents=True)
+        (main.CORE_STORAGE_ROOT / "storage" / "markdown").mkdir(parents=True)
         self.external_file = self.temporary_root / "outside.md"
         self.external_file.write_text("temporary outside content", encoding="utf-8")
 
     def tearDown(self):
         self.core_root_patch.stop()
+        self.storage_root_patch.stop()
         self.database_path_patch.stop()
         self.temporary_directory.cleanup()
 
@@ -53,7 +58,7 @@ class DocumentPathSecurityTests(unittest.TestCase):
         self.assertNotIn(str(self.temporary_root), raised.exception.detail)
 
     def test_valid_in_core_markdown_path_is_read(self):
-        document_path = self.core_root / "storage" / "markdown" / "inside.md"
+        document_path = main.CORE_STORAGE_ROOT / "storage" / "markdown" / "inside.md"
         document_path.write_text("safe in-Core content", encoding="utf-8")
         self.register_document("safe_doc", "storage/markdown/inside.md")
 
@@ -82,7 +87,7 @@ class DocumentPathSecurityTests(unittest.TestCase):
         (external_directory / "linked.md").write_text(
             "temporary symlink target", encoding="utf-8"
         )
-        link_path = self.core_root / "storage" / "markdown" / "linked_directory"
+        link_path = main.CORE_STORAGE_ROOT / "storage" / "markdown" / "linked_directory"
 
         try:
             link_path.symlink_to(external_directory, target_is_directory=True)

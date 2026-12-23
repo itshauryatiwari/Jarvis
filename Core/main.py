@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from storage_config import CORE_STORAGE_ROOT, initialize_storage_directories
 
 from index.database import (
     InvalidSearchQuery,
@@ -33,6 +34,7 @@ from index.database import (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    initialize_storage_directories(CORE_STORAGE_ROOT)
     initialize_database()
     yield
 
@@ -316,7 +318,7 @@ def _resolve_document_path(location: str) -> Path:
         raise HTTPException(status_code=403, detail=forbidden_detail)
 
     try:
-        core_root = CORE_ROOT.resolve()
+        core_root = CORE_STORAGE_ROOT.resolve()
         stored_path = Path(location)
         if not stored_path.is_absolute() and (stored_path.drive or stored_path.root):
             raise HTTPException(status_code=403, detail=forbidden_detail)
@@ -375,7 +377,7 @@ def create_project(name: str):
             detail="Project already exists or its ID is already in use"
         )
 
-    projects_root = CORE_ROOT / "storage" / "projects"
+    projects_root = CORE_STORAGE_ROOT / "storage" / "projects"
     project_folder = projects_root / name.replace(" ", "_")
     try:
         project_path_is_contained = project_folder.resolve().is_relative_to(
@@ -404,7 +406,11 @@ def create_project(name: str):
     context_file_created = False
 
     try:
-        for directory in (CORE_ROOT, CORE_ROOT / "storage", projects_root):
+        for directory in (
+            CORE_STORAGE_ROOT,
+            CORE_STORAGE_ROOT / "storage",
+            projects_root,
+        ):
             try:
                 directory.mkdir()
             except FileExistsError:
@@ -433,7 +439,7 @@ def create_project(name: str):
             ) from exc
         context_content = context_file.read_text(encoding="utf-8")
 
-        relative_location = context_file.relative_to(CORE_ROOT)
+        relative_location = context_file.relative_to(CORE_STORAGE_ROOT)
         location = str(relative_location).replace("\\", "/")
         create_project_bundle(
             project_id=project_id,

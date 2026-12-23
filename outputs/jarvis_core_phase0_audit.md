@@ -1,5 +1,7 @@
 # Jarvis Core V0 — Phase 0 Audit Report
 
+> Historical snapshot (2026-10-17): this report describes the pre-migration layout and source state. Its `Core/index` and `Core/storage` locations are historical references, not the active storage configuration. Current path configuration is in `Core/storage_config.py`; migration verification is still pending.
+
 **Audit date:** 2026-10-17  
 **Scope:** Read-only baseline inspection of `C:\Users\dell\Documents\Jarvis\Core`  
 **Overall result:** Core structure and current data consistency are mapped. The SQLite data layer was inspected and queried read-only. FastAPI runtime behavior and write-capable project creation could not be exercised because the configured Python runtime is inaccessible; those behaviors remain unverified.

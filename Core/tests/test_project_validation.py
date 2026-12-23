@@ -17,12 +17,17 @@ class ProjectValidationTests(unittest.TestCase):
             database, "DATABASE_PATH", temporary_root / "core.db"
         )
         self.core_root_patch = patch.object(main, "CORE_ROOT", temporary_root / "core")
+        self.storage_root_patch = patch.object(
+            main, "CORE_STORAGE_ROOT", temporary_root / "CoreStorage"
+        )
         self.database_path_patch.start()
         self.core_root_patch.start()
+        self.storage_root_patch.start()
         database.initialize_database()
 
     def tearDown(self):
         self.core_root_patch.stop()
+        self.storage_root_patch.stop()
         self.database_path_patch.stop()
         self.temp_directory.cleanup()
 
@@ -42,13 +47,13 @@ class ProjectValidationTests(unittest.TestCase):
         self.assertEqual(result["type"], "project")
         self.assertEqual(result["name"], "RPG Game")
         self.assertTrue(result["id"].startswith("project_"))
-        self.assertTrue((main.CORE_ROOT / result["location"]).is_file())
+        self.assertTrue((main.CORE_STORAGE_ROOT / result["location"]).is_file())
         self.assertEqual(database.get_project(result["id"])[1], "RPG Game")
         self.assertEqual(database.get_entry(result["id"])[2], "RPG Game")
 
         dotted_name = main.create_project("Project.v2")
         self.assertEqual(dotted_name["id"], "project_project_v2")
-        self.assertTrue((main.CORE_ROOT / dotted_name["location"]).is_file())
+        self.assertTrue((main.CORE_STORAGE_ROOT / dotted_name["location"]).is_file())
 
     def test_invalid_names_return_http_400_without_creating_records_or_paths(self):
         invalid_names = (
@@ -78,11 +83,11 @@ class ProjectValidationTests(unittest.TestCase):
 
         self.assertEqual(self.count_rows("projects"), 0)
         self.assertEqual(self.count_rows("entries"), 0)
-        self.assertFalse((main.CORE_ROOT / "storage" / "projects").exists())
+        self.assertFalse((main.CORE_STORAGE_ROOT / "storage" / "projects").exists())
 
     def test_generated_id_collision_does_not_overwrite_or_reuse_project(self):
         first = main.create_project("RPG Game")
-        context_path = main.CORE_ROOT / first["location"]
+        context_path = main.CORE_STORAGE_ROOT / first["location"]
         original_content = context_path.read_text(encoding="utf-8")
 
         with self.assertRaises(HTTPException) as raised:
@@ -107,11 +112,11 @@ class ProjectValidationTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 409)
         self.assertIsNone(database.get_project("project_existing_name"))
         self.assertEqual(database.get_entry("project_existing_name")[2], "Existing Record")
-        self.assertFalse((main.CORE_ROOT / "storage" / "projects").exists())
+        self.assertFalse((main.CORE_STORAGE_ROOT / "storage" / "projects").exists())
 
     def test_existing_storage_directory_is_not_reused_or_overwritten(self):
         context_path = (
-            main.CORE_ROOT
+            main.CORE_STORAGE_ROOT
             / "storage"
             / "projects"
             / "Already_There"

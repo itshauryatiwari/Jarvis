@@ -20,12 +20,17 @@ class ProjectCreationAtomicityTests(unittest.TestCase):
             database, "DATABASE_PATH", temporary_root / "test-core.db"
         )
         self.core_root_patch = patch.object(main, "CORE_ROOT", self.core_root)
+        self.storage_root_patch = patch.object(
+            main, "CORE_STORAGE_ROOT", temporary_root / "CoreStorage"
+        )
         self.database_path_patch.start()
         self.core_root_patch.start()
+        self.storage_root_patch.start()
         database.initialize_database()
 
     def tearDown(self):
         self.core_root_patch.stop()
+        self.storage_root_patch.stop()
         self.database_path_patch.stop()
         self.temporary_directory.cleanup()
 
@@ -44,12 +49,12 @@ class ProjectCreationAtomicityTests(unittest.TestCase):
         self.assertEqual(self.row_count("projects"), 0)
         self.assertEqual(self.row_count("entries"), 0)
         self.assertEqual(self.row_count("content_search"), 0)
-        self.assertFalse((self.core_root / "storage").exists())
+        self.assertFalse((main.CORE_STORAGE_ROOT / "storage").exists())
 
     def test_success_creates_file_and_all_database_records(self):
         result = main.create_project("Atomic Project")
 
-        context_file = self.core_root / result["location"]
+        context_file = main.CORE_STORAGE_ROOT / result["location"]
         self.assertTrue(context_file.is_file())
         self.assertEqual(result["id"], "project_atomic_project")
         self.assertEqual(self.row_count("projects"), 1)
@@ -64,7 +69,7 @@ class ProjectCreationAtomicityTests(unittest.TestCase):
         result = main.create_project("RPG Game")
 
         self.assertEqual(result["id"], "project_rpg_game")
-        self.assertTrue((self.core_root / result["location"]).is_file())
+        self.assertTrue((main.CORE_STORAGE_ROOT / result["location"]).is_file())
         self.assertEqual(self.row_count("projects"), 1)
         self.assertEqual(self.row_count("entries"), 1)
         self.assertEqual(self.row_count("content_search"), 1)
@@ -204,7 +209,7 @@ class ProjectCreationAtomicityTests(unittest.TestCase):
 
     def test_duplicate_existing_file_and_records_remain_unchanged(self):
         project_id = "project_existing_project"
-        project_folder = self.core_root / "storage" / "projects" / "Existing_Project"
+        project_folder = main.CORE_STORAGE_ROOT / "storage" / "projects" / "Existing_Project"
         context_file = project_folder / "context.md"
         context_file.parent.mkdir(parents=True)
         context_file.write_text("existing context\n", encoding="utf-8")

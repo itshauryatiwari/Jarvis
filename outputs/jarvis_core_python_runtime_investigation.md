@@ -1,5 +1,7 @@
 # Jarvis Core V0 — Python Runtime Failure Investigation
 
+> Historical investigation (2026-10-17): the paths and identity details below describe that earlier environment. In the current migration session, the configured venv still fails because its base interpreter path returns `Access is denied`; the full test suite has therefore not run.
+
 **Investigation date:** 2026-10-17  
 **Core:** `C:\Users\dell\Documents\Jarvis\Core`  
 **Result:** No repair was performed. No Python, package, permission, policy, PATH, environment variable, source, database, or Markdown change was made.

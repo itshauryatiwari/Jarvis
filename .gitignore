@@ -1,16 +1,11 @@
-﻿# Python generated files
+# Python generated files
 __pycache__/
 *.py[cod]
 
 # Virtual environments
 .venv/
 
-# Local Core databases and backups
-/Core/index/core.db
-/Core/index/core.db-*
-/Core/index/core.db.backup
+# All persistent user data is stored outside the Core repository.
+/CoreStorage/
 # Temporary verification artifacts
 .work/
-
-# Local Phase 2 test project
-/Core/storage/projects/Jarvis_Phase2_Test/

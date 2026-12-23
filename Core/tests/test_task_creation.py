@@ -24,13 +24,18 @@ class TaskCreationTests(unittest.TestCase):
             database, "DATABASE_PATH", temporary_root / "task-creation.db"
         )
         self.core_root_patch = patch.object(main, "CORE_ROOT", self.core_root)
+        self.storage_root_patch = patch.object(
+            main, "CORE_STORAGE_ROOT", temporary_root / "CoreStorage"
+        )
         self.database_path_patch.start()
         self.core_root_patch.start()
+        self.storage_root_patch.start()
         database.initialize_database()
         self.project = main.create_project("Task Creation Project")
 
     def tearDown(self):
         self.core_root_patch.stop()
+        self.storage_root_patch.stop()
         self.database_path_patch.stop()
         self.temporary_directory.cleanup()
 

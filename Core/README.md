@@ -2,6 +2,21 @@
 
 Jarvis Core V0 is a local FastAPI application backed by SQLite/FTS5 and Markdown storage. The ASGI application is `main:app` in the project root.
 
+## Persistent storage layout
+
+Application code stays in `Core/`. Persistent data is stored in the sibling `CoreStorage/` directory at the Jarvis repository root, resolved relative to `Core/storage_config.py` (not to a hardcoded machine path):
+
+```text
+Jarvis/
+├── Core/                         # application and database implementation
+└── CoreStorage/
+    ├── index/core.db             # SQLite database
+    ├── storage/                  # Markdown and project files
+    └── backups/                  # backup/archive area
+```
+
+The storage path constants are centralized in `storage_config.py`. FastAPI startup initializes the standard storage directories, and the database connection creates its `index/` parent when needed. The repository `.gitignore` excludes all of `CoreStorage/`; do not add persistent user data there to Git. Tests override both the database path and storage root to use temporary directories.
+
 ## Runtime requirements
 
 Use 64-bit CPython **3.14.6**, which is the version recorded in the existing `.venv/pyvenv.cfg`. The pinned FastAPI and Uvicorn releases require Python 3.10 or newer; 3.14.6 is the project's configured target. The Python `sqlite3` module must be built with SQLite FTS5 support because database initialization creates an FTS5 virtual table.
@@ -34,7 +49,7 @@ From the Core project directory, run this single command:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-The suite uses Python's built-in `unittest` discovery. Database-backed tests point `index.database.DATABASE_PATH` to temporary databases. Tests that exercise storage or project creation use temporary Core roots and temporary Markdown files. They do not use the real `index/core.db` or existing Core Markdown files.
+The suite uses Python's built-in `unittest` discovery. Database-backed tests point `index.database.DATABASE_PATH` to temporary databases. Tests that exercise storage or project creation use temporary storage roots and temporary Markdown files. They do not use the persistent `CoreStorage/` directory.
 
 ## Start the local API
 
@@ -44,4 +59,4 @@ From the Core project directory, run:
 .\.venv\Scripts\python.exe -m uvicorn main:app --app-dir . --reload
 ```
 
-The FastAPI lifespan initializes the configured database when the application starts. Use the existing Core database only when intentionally running the application, not when running tests.
+The FastAPI lifespan initializes the configured database when the application starts. Starting the app creates `CoreStorage/index/core.db` if it does not already exist. The test suite uses temporary databases and storage; do not point tests at the persistent storage directory.

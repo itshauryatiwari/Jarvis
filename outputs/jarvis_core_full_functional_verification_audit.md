@@ -1,5 +1,7 @@
 # Jarvis Core V0 — Full Functional Verification Audit
 
+> Historical snapshot (2026-10-17): this report describes the pre-migration layout and implementation state. Its `Core/index` and `Core/storage` paths are historical references, not the active storage configuration. Current path configuration is in `Core/storage_config.py`; migration verification is still pending.
+
 **Audit date:** 2026-10-17  
 **Core path:** `C:\Users\dell\Documents\Jarvis\Core`  
 **Method:** Static source inspection; read-only examination of the real Core database; write/edge-case SQL probes against an isolated copy only. No Core source, configuration, real database, or Markdown content was changed.

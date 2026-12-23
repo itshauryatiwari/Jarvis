@@ -17,11 +17,18 @@ class DatabaseInitializationTests(unittest.IsolatedAsyncioTestCase):
         self.core_root_path_patch = patch.object(
             main, "CORE_ROOT", Path(self.temp_directory.name) / "core"
         )
+        self.storage_root_patch = patch.object(
+            main,
+            "CORE_STORAGE_ROOT",
+            Path(self.temp_directory.name) / "CoreStorage",
+        )
         self.database_path_patch.start()
         self.core_root_path_patch.start()
+        self.storage_root_patch.start()
 
     def tearDown(self):
         self.core_root_path_patch.stop()
+        self.storage_root_patch.stop()
         self.database_path_patch.stop()
         self.temp_directory.cleanup()
 
