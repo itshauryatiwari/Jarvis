@@ -1,6 +1,7 @@
 """Canonical paths for Jarvis Core code and persistent storage."""
 
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 CORE_ROOT = Path(__file__).resolve().parent
@@ -13,6 +14,7 @@ STORAGE_DIRECTORY = CORE_STORAGE_ROOT / "storage"
 PROJECTS_DIRECTORY = STORAGE_DIRECTORY / "projects"
 MARKDOWN_DIRECTORY = STORAGE_DIRECTORY / "markdown"
 BACKUPS_DIRECTORY = CORE_STORAGE_ROOT / "backups"
+LOCAL_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
 def initialize_storage_directories(storage_root: Path = CORE_STORAGE_ROOT) -> None:

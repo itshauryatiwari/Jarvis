@@ -24,6 +24,10 @@ class TaskIdConflictError(ValueError):
     """Raised when a generated task ID is already in use."""
 
 
+class ProjectLoggingDisabledError(ValueError):
+    """Raised when a project log is appended while project logging is disabled."""
+
+
 def get_connection():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH)
@@ -50,9 +54,22 @@ def initialize_database():
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 status TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                logging_enabled INTEGER NOT NULL DEFAULT 0
+                    CHECK (logging_enabled IN (0, 1))
             )
         """)
+
+        project_columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        if "logging_enabled" not in project_columns:
+            connection.execute("""
+                ALTER TABLE projects
+                ADD COLUMN logging_enabled INTEGER NOT NULL DEFAULT 0
+                    CHECK (logging_enabled IN (0, 1))
+            """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS tasks (
@@ -189,6 +206,123 @@ def update_indexed_document(entry_id, name, content):
 
     finally:
         connection.close()
+
+
+def _rollback_or_raise(connection, operation_error):
+    try:
+        connection.rollback()
+    except Exception as rollback_error:
+        raise RuntimeError(
+            "Database operation failed and transaction rollback failed; "
+            "recovery is required"
+        ) from rollback_error
+
+
+def set_project_logging_enabled(project_id, enabled):
+    if not isinstance(enabled, bool):
+        raise ValueError("Project logging setting must be a boolean")
+
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        cursor = connection.execute(
+            "UPDATE projects SET logging_enabled = ? WHERE id = ?",
+            (int(enabled), project_id),
+        )
+        if cursor.rowcount == 0:
+            try:
+                connection.rollback()
+            except Exception as rollback_error:
+                raise RuntimeError(
+                    "Database operation failed and transaction rollback failed; "
+                    "recovery is required"
+                ) from rollback_error
+            return None
+        connection.commit()
+        return enabled
+    except Exception as operation_error:
+        _rollback_or_raise(connection, operation_error)
+        raise
+    finally:
+        connection.close()
+
+
+def append_indexed_log(
+    entry_id,
+    entry_type,
+    name,
+    location,
+    project_id,
+    append_markdown,
+):
+    """Append Markdown while holding a DB write transaction and sync its index."""
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        if project_id is not None:
+            project = connection.execute(
+                "SELECT logging_enabled FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if project is None:
+                raise LookupError("Project not found")
+            if not project[0]:
+                raise ProjectLoggingDisabledError("Project logging is disabled")
+
+        existing = connection.execute(
+            "SELECT type, name, location FROM entries WHERE id = ?",
+            (entry_id,),
+        ).fetchone()
+        if existing is None:
+            connection.execute(
+                """
+                INSERT INTO entries (id, type, name, location, parent_id, metadata)
+                VALUES (?, ?, ?, ?, NULL, NULL)
+                """,
+                (entry_id, entry_type, name, location),
+            )
+        elif existing != (entry_type, name, location):
+            raise sqlite3.IntegrityError("Daily log index identity conflicts")
+
+        content = append_markdown()
+        connection.execute("DELETE FROM content_search WHERE entry_id = ?", (entry_id,))
+        connection.execute(
+            "INSERT INTO content_search (entry_id, name, content) VALUES (?, ?, ?)",
+            (entry_id, name, content),
+        )
+        connection.commit()
+        return content
+    except Exception as operation_error:
+        _rollback_or_raise(connection, operation_error)
+        raise
+    finally:
+        connection.close()
+
+
+def create_handoff_record(handoff_id, name, location, content):
+    """Register a handoff and its searchable content atomically."""
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            """
+            INSERT INTO entries (id, type, name, location, parent_id, metadata)
+            VALUES (?, 'handoff', ?, ?, NULL, NULL)
+            """,
+            (handoff_id, name, location),
+        )
+        connection.execute(
+            "INSERT INTO content_search (entry_id, name, content) VALUES (?, ?, ?)",
+            (handoff_id, name, content),
+        )
+        connection.commit()
+    except Exception as operation_error:
+        _rollback_or_raise(connection, operation_error)
+        raise
+    finally:
+        connection.close()
+
 
 def _execute_search(query):
     connection = get_connection()

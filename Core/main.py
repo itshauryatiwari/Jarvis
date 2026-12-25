@@ -1,5 +1,7 @@
 from pathlib import Path
 import tempfile
+import os
+import threading
 from datetime import datetime
 from uuid import uuid4
 from typing import Literal
@@ -8,10 +10,14 @@ from contextlib import asynccontextmanager
 import sqlite3
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from storage_config import CORE_STORAGE_ROOT, initialize_storage_directories
+from storage_config import (
+    CORE_STORAGE_ROOT,
+    LOCAL_TIMEZONE,
+    initialize_storage_directories,
+)
 
 from index.database import (
     InvalidSearchQuery,
@@ -26,6 +32,10 @@ from index.database import (
     TaskParentNotFoundError,
     TaskParentProjectMismatchError,
     update_indexed_document,
+    append_indexed_log,
+    create_handoff_record,
+    set_project_logging_enabled,
+    ProjectLoggingDisabledError,
     create_task_record,
     get_tasks_for_project,
     update_task_status_record,
@@ -39,6 +49,26 @@ async def lifespan(_app: FastAPI):
     yield
 
 class ProjectContextUpdate(BaseModel):
+    content: str
+
+
+class DailyLogAppendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entry: str
+    project_id: str | None = None
+
+
+class ProjectLoggingUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: StrictBool
+
+
+class HandoffSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str
     content: str
 
 
@@ -73,6 +103,201 @@ class TaskStatusUpdateRequest(BaseModel):
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
 
 CORE_ROOT = Path(__file__).parent
+_daily_log_locks_guard = threading.Lock()
+_daily_log_locks: dict[str, threading.Lock] = {}
+
+
+def _daily_log_lock(path: Path) -> threading.Lock:
+    lock_key = str(path.resolve())
+    with _daily_log_locks_guard:
+        return _daily_log_locks.setdefault(lock_key, threading.Lock())
+
+
+def set_project_logging(project_id: str, enabled: bool):
+    if not isinstance(project_id, str) or not project_id.strip():
+        raise HTTPException(status_code=400, detail="Project ID cannot be empty")
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="Enabled must be a boolean")
+
+    result = set_project_logging_enabled(project_id, enabled)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"project_id": project_id, "logging_enabled": result}
+
+
+def append_daily_log(entry: str, project_id: str | None = None):
+    if not isinstance(entry, str) or not entry.strip():
+        raise HTTPException(status_code=400, detail="Log entry cannot be empty")
+    if project_id is not None and (
+        not isinstance(project_id, str) or not project_id.strip()
+    ):
+        raise HTTPException(status_code=400, detail="Project ID cannot be empty")
+
+    current_time = datetime.now(LOCAL_TIMEZONE)
+    timestamp = current_time.isoformat(timespec="seconds")
+    log_date = current_time.date().isoformat()
+    if project_id is None:
+        entry_id = f"daily_log_{log_date.replace('-', '_')}"
+        entry_type = "daily_log"
+        name = f"Daily Jarvis Log {log_date}"
+        log_path = CORE_STORAGE_ROOT / "storage" / "markdown" / f"daily-log-{log_date}.md"
+    else:
+        project_entry = get_entry(project_id)
+        if project_entry is None or project_entry[1] != "project":
+            raise HTTPException(status_code=404, detail="Project not found")
+        project_context_path = _resolve_document_path(project_entry[3])
+        log_path = project_context_path.parent / "logs" / f"daily-log-{log_date}.md"
+        entry_id = f"project_daily_log_{project_id}_{log_date.replace('-', '_')}"
+        entry_type = "project_daily_log"
+        name = f"Project Daily Log {project_id} {log_date}"
+
+    if log_path.is_symlink():
+        raise HTTPException(status_code=403, detail="Daily log path is forbidden")
+
+    try:
+        relative_location = log_path.relative_to(CORE_STORAGE_ROOT)
+        resolved_log_path = _resolve_document_path(
+            str(relative_location).replace("\\", "/")
+        )
+    except (ValueError, OSError, RuntimeError):
+        raise HTTPException(status_code=403, detail="Daily log path is forbidden") from None
+
+    location = str(relative_location).replace("\\", "/")
+    checkpoint = {"attempted": False, "existed": False, "size": 0}
+    block = f"### {timestamp}\n\n{entry}"
+    if not entry.endswith("\n"):
+        block += "\n"
+    block += "\n---\n\n"
+    encoded_block = block.encode("utf-8")
+
+    def append_markdown() -> str:
+        resolved_log_path.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint["existed"] = resolved_log_path.exists()
+        if checkpoint["existed"]:
+            if not resolved_log_path.is_file():
+                raise IsADirectoryError(str(resolved_log_path))
+            checkpoint["size"] = resolved_log_path.stat().st_size
+
+        with resolved_log_path.open("ab") as stream:
+            checkpoint["attempted"] = True
+            if checkpoint["size"] and resolved_log_path.read_bytes()[-1:] != b"\n":
+                stream.write(b"\n")
+            stream.write(encoded_block)
+            stream.flush()
+            os.fsync(stream.fileno())
+        return resolved_log_path.read_text(encoding="utf-8")
+
+    lock = _daily_log_lock(resolved_log_path)
+    with lock:
+        try:
+            content = append_indexed_log(
+                entry_id=entry_id,
+                entry_type=entry_type,
+                name=name,
+                location=location,
+                project_id=project_id,
+                append_markdown=append_markdown,
+            )
+        except ProjectLoggingDisabledError:
+            raise HTTPException(
+                status_code=409,
+                detail="Project logging is disabled",
+            ) from None
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Project not found") from None
+        except Exception as operation_error:
+            if checkpoint["attempted"]:
+                try:
+                    if checkpoint["existed"]:
+                        with resolved_log_path.open("r+b") as stream:
+                            stream.truncate(checkpoint["size"])
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    else:
+                        resolved_log_path.unlink(missing_ok=True)
+                except Exception as rollback_error:
+                    raise RuntimeError(
+                        "Daily log operation failed and Markdown rollback failed; "
+                        "recovery is required"
+                    ) from rollback_error
+            if isinstance(operation_error, HTTPException):
+                raise
+            if isinstance(operation_error, PermissionError):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Daily log storage is not accessible",
+                ) from None
+            if isinstance(operation_error, OSError):
+                raise HTTPException(
+                    status_code=500,
+                    detail="Daily log could not be written",
+                ) from None
+            raise
+
+    return {
+        "id": entry_id,
+        "type": entry_type,
+        "name": name,
+        "location": location,
+        "timestamp": timestamp,
+        "content": content,
+    }
+
+
+def save_handoff(title: str, content: str):
+    if not isinstance(title, str) or not title.strip():
+        raise HTTPException(status_code=400, detail="Handoff title cannot be empty")
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(status_code=400, detail="Handoff content cannot be empty")
+
+    handoff_uuid = uuid4()
+    handoff_id = f"handoff_{handoff_uuid}"
+    name = f"Handoff: {title} [{handoff_uuid}]"
+    location = f"storage/markdown/handoff-{handoff_uuid}.md"
+    handoff_path = _resolve_document_path(location)
+    markdown = f"# {title}\n\n{content}"
+    file_created = False
+
+    try:
+        handoff_path.parent.mkdir(parents=True, exist_ok=True)
+        with handoff_path.open("x", encoding="utf-8", newline="") as stream:
+            file_created = True
+            stream.write(markdown)
+            stream.flush()
+            os.fsync(stream.fileno())
+        create_handoff_record(
+            handoff_id=handoff_id,
+            name=name,
+            location=location,
+            content=markdown,
+        )
+    except Exception as operation_error:
+        if file_created:
+            try:
+                handoff_path.unlink()
+            except Exception as rollback_error:
+                raise RuntimeError(
+                    "Handoff save failed and its Markdown file could not be removed; "
+                    "a possible orphaned handoff requires recovery"
+                ) from rollback_error
+        if isinstance(operation_error, PermissionError):
+            raise HTTPException(
+                status_code=403,
+                detail="Handoff storage is not accessible",
+            ) from None
+        if isinstance(operation_error, OSError):
+            raise HTTPException(
+                status_code=500,
+                detail="Handoff could not be saved",
+            ) from None
+        raise
+
+    return {
+        "id": handoff_id,
+        "type": "handoff",
+        "name": name,
+        "location": location,
+    }
 
 def _atomic_write_text(file_path: Path, content: str) -> None:
     """Write text through a unique temporary file in the same directory."""
@@ -641,6 +866,25 @@ def update_project_context_endpoint(
     request: ProjectContextUpdate,
 ):
     return update_project_context(project_id, request.content)
+
+
+@app.put("/projects/{project_id}/logging")
+def set_project_logging_endpoint(
+    project_id: str,
+    request: ProjectLoggingUpdateRequest,
+):
+    return set_project_logging(project_id, request.enabled)
+
+
+@app.post("/logs/daily")
+def append_daily_log_endpoint(request: DailyLogAppendRequest):
+    return append_daily_log(request.entry, request.project_id)
+
+
+@app.post("/handoffs")
+def save_handoff_endpoint(request: HandoffSaveRequest):
+    return save_handoff(request.title, request.content)
+
 
 @app.get("/read/{document_id}")
 def read(document_id: str):

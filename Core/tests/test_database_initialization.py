@@ -45,6 +45,11 @@ class DatabaseInitializationTests(unittest.IsolatedAsyncioTestCase):
                 {"entries", "projects", "content_search"}.issubset(table_names)
             )
 
+            project_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(projects)")
+            }
+            self.assertIn("logging_enabled", project_columns)
+
             fts_columns = [
                 row[1]
                 for row in connection.execute("PRAGMA table_info(content_search)")
@@ -104,6 +109,54 @@ class DatabaseInitializationTests(unittest.IsolatedAsyncioTestCase):
                     ("preserved",),
                 ).fetchall(),
                 [("entry_existing",)],
+            )
+        finally:
+            connection.close()
+
+    async def test_existing_projects_migrate_with_logging_disabled(self):
+        connection = database.get_connection()
+        try:
+            connection.execute("""
+                CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            """)
+            connection.execute(
+                "INSERT INTO projects (id, name, status, created_at) VALUES (?, ?, ?, ?)",
+                ("project_legacy", "Legacy Project", "active", "2026-12-25T00:00:00"),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        database.initialize_database()
+
+        connection = database.get_connection()
+        try:
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(projects)")
+            }
+            self.assertIn("logging_enabled", columns)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT logging_enabled FROM projects WHERE id = ?",
+                    ("project_legacy",),
+                ).fetchone()[0],
+                0,
+            )
+            connection.execute(
+                "INSERT INTO projects (id, name, status, created_at) VALUES (?, ?, ?, ?)",
+                ("project_new", "New Project", "active", "2026-12-25T00:00:00"),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT logging_enabled FROM projects WHERE id = ?",
+                    ("project_new",),
+                ).fetchone()[0],
+                0,
             )
         finally:
             connection.close()
