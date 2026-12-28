@@ -20,7 +20,9 @@ from storage_config import (
 )
 
 from index.database import (
+    AmbiguousEntryNameError,
     InvalidSearchQuery,
+    RecoveryRequiredError,
     get_entry,
     search_index,
     find_entry_by_name,
@@ -31,7 +33,7 @@ from index.database import (
     TaskProjectNotFoundError,
     TaskParentNotFoundError,
     TaskParentProjectMismatchError,
-    update_indexed_document,
+    update_indexed_document_with_markdown,
     append_indexed_log,
     create_handoff_record,
     set_project_logging_enabled,
@@ -98,6 +100,71 @@ class TaskStatusUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["pending", "in_progress", "blocked", "completed"]
+
+
+class SearchResultResponse(BaseModel):
+    id: str
+    type: str
+    name: str
+    location: str
+    parent_id: str | None
+    metadata: str | None
+
+
+class SearchCoreResponse(BaseModel):
+    query: str
+    results: list[SearchResultResponse]
+
+
+class ReadDocumentResponse(BaseModel):
+    id: str
+    type: str
+    name: str
+    location: str
+    content: str
+
+
+class ProjectContextResponse(BaseModel):
+    id: str
+    type: Literal["project"]
+    name: str
+    location: str
+    content: str
+
+
+class CreateProjectResponse(BaseModel):
+    id: str
+    type: Literal["project"]
+    name: str
+    location: str
+
+
+class TaskResponse(BaseModel):
+    id: str
+    project_id: str
+    name: str
+    description: str
+    status: Literal["pending", "in_progress", "blocked", "completed"]
+    created_at: str
+    updated_at: str
+    parent_task_id: str | None
+    level: int
+
+
+class DailyLogResponse(BaseModel):
+    id: str
+    type: Literal["daily_log", "project_daily_log"]
+    name: str
+    location: str
+    timestamp: str
+    content: str
+
+
+class HandoffResponse(BaseModel):
+    id: str
+    type: Literal["handoff"]
+    name: str
+    location: str
 
 
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
@@ -206,6 +273,8 @@ def append_daily_log(entry: str, project_id: str | None = None):
         except LookupError:
             raise HTTPException(status_code=404, detail="Project not found") from None
         except Exception as operation_error:
+            if isinstance(operation_error, RecoveryRequiredError):
+                raise
             if checkpoint["attempted"]:
                 try:
                     if checkpoint["existed"]:
@@ -216,7 +285,7 @@ def append_daily_log(entry: str, project_id: str | None = None):
                     else:
                         resolved_log_path.unlink(missing_ok=True)
                 except Exception as rollback_error:
-                    raise RuntimeError(
+                    raise RecoveryRequiredError(
                         "Daily log operation failed and Markdown rollback failed; "
                         "recovery is required"
                     ) from rollback_error
@@ -272,11 +341,13 @@ def save_handoff(title: str, content: str):
             content=markdown,
         )
     except Exception as operation_error:
+        if isinstance(operation_error, RecoveryRequiredError):
+            raise
         if file_created:
             try:
                 handoff_path.unlink()
             except Exception as rollback_error:
-                raise RuntimeError(
+                raise RecoveryRequiredError(
                     "Handoff save failed and its Markdown file could not be removed; "
                     "a possible orphaned handoff requires recovery"
                 ) from rollback_error
@@ -335,6 +406,14 @@ async def request_validation_error_handler(_request, _exc):
         status_code=400,
         content={"detail": "Invalid request parameters"},
     )
+
+
+@app.exception_handler(RecoveryRequiredError)
+async def recovery_required_error_handler(_request, exc):
+    detail = str(exc)
+    if not detail.startswith("Recovery required:"):
+        detail = f"Recovery required: {detail}"
+    return JSONResponse(status_code=500, content={"detail": detail})
 
 
 def find_document(name: str):
@@ -458,6 +537,18 @@ def read_document(document_id: str):
         "content": content
     }
 
+
+def read_project(project_id: str):
+    result = get_entry(project_id)
+    if result is None or result[1] != "project":
+        raise HTTPException(
+            status_code=404,
+            detail="Project not found in Core Index",
+        )
+
+    return read_document(project_id)
+
+
 def update_project_context(project_id: str, content: str):
     if not isinstance(content, str) or not content.strip():
         raise HTTPException(
@@ -475,55 +566,63 @@ def update_project_context(project_id: str, content: str):
 
     entry_id, entry_type, entry_name, location, parent_id, metadata = result
     file_path = _resolve_document_path(location)
+    write_state = {"old_content": None, "written": False}
 
-    try:
-        if not file_path.is_file():
+    def write_markdown():
+        try:
+            if not file_path.is_file():
+                raise HTTPException(
+                    status_code=404,
+                    detail="Project context file could not be found in storage",
+                )
+            old_content = file_path.read_text(encoding="utf-8")
+        except PermissionError:
+            raise HTTPException(
+                status_code=403,
+                detail="Access to this project context is forbidden",
+            ) from None
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             raise HTTPException(
                 status_code=404,
                 detail="Project context file could not be found in storage",
-            )
+            ) from None
 
-        old_content = file_path.read_text(encoding="utf-8")
-
-    except PermissionError:
-        raise HTTPException(
-            status_code=403,
-            detail="Access to this project context is forbidden",
-        ) from None
-    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
-        raise HTTPException(
-            status_code=404,
-            detail="Project context file could not be found in storage",
-        ) from None
-
-    # Replace the Markdown file safely before updating the search index.
-    try:
-        _atomic_write_text(file_path, content)
-    except PermissionError:
-        raise HTTPException(
-            status_code=403,
-            detail="Access to this project context is forbidden",
-        ) from None
-    except OSError:
-        raise HTTPException(
-            status_code=500,
-            detail="Project context could not be written to storage",
-        ) from None
-
-    try:
-        update_indexed_document(entry_id, entry_name, content)
-
-    except Exception as index_error:
-        # The index update failed, so attempt to restore the original Markdown.
+        write_state["old_content"] = old_content
         try:
-            _atomic_write_text(file_path, old_content)
-        except Exception as rollback_error:
-            raise RuntimeError(
-                "Index update failed and Markdown rollback also failed. "
-                "The project context file and search index may be inconsistent."
-            ) from rollback_error
+            _atomic_write_text(file_path, content)
+        except PermissionError:
+            raise HTTPException(
+                status_code=403,
+                detail="Access to this project context is forbidden",
+            ) from None
+        except OSError:
+            raise HTTPException(
+                status_code=500,
+                detail="Project context could not be written to storage",
+            ) from None
 
-        raise index_error
+        write_state["written"] = True
+        return old_content
+
+    try:
+        update_indexed_document_with_markdown(
+            entry_id,
+            entry_name,
+            content,
+            write_markdown,
+        )
+    except RecoveryRequiredError:
+        raise
+    except Exception as operation_error:
+        if write_state["written"]:
+            try:
+                _atomic_write_text(file_path, write_state["old_content"])
+            except Exception as rollback_error:
+                raise RecoveryRequiredError(
+                    "Index update failed and Markdown rollback also failed. "
+                    "The project context file and search index may be inconsistent."
+                ) from rollback_error
+        raise operation_error
 
     return {
         "id": entry_id,
@@ -676,6 +775,8 @@ def create_project(name: str):
         )
 
     except BaseException as exc:
+        if isinstance(exc, RecoveryRequiredError):
+            raise
         try:
             _cleanup_project_attempt_files(
                 context_file,
@@ -683,7 +784,7 @@ def create_project(name: str):
                 created_directories,
             )
         except RuntimeError as rollback_error:
-            raise RuntimeError(
+            raise RecoveryRequiredError(
                 "Project creation failed and filesystem rollback was incomplete"
             ) from rollback_error
 
@@ -722,7 +823,7 @@ def root():
     return {"status": "Jarvis Core is running"}
 
 
-@app.post("/projects")
+@app.post("/projects", response_model=CreateProjectResponse, status_code=200)
 def create_project_endpoint(name: str):
     return create_project(name)
 
@@ -773,7 +874,11 @@ def create_task(project_id: str, request: TaskCreateRequest):
     return created_task
 
 
-@app.post("/projects/{project_id}/tasks")
+@app.post(
+    "/projects/{project_id}/tasks",
+    response_model=TaskResponse,
+    status_code=200,
+)
 def create_task_endpoint(project_id: str, request: TaskCreateRequest):
     return create_task(project_id, request)
 
@@ -855,17 +960,30 @@ def update_task_status(task_id: str, request: TaskStatusUpdateRequest):
     return updated_task_response
 
 
-@app.put("/tasks/{task_id}/status")
+@app.put("/tasks/{task_id}/status", response_model=TaskResponse, status_code=200)
 def update_task_status_endpoint(task_id: str, request: TaskStatusUpdateRequest):
     return update_task_status(task_id, request)
 
 
-@app.put("/projects/{project_id}/context")
+@app.put(
+    "/projects/{project_id}/context",
+    response_model=ProjectContextResponse,
+    status_code=200,
+)
 def update_project_context_endpoint(
     project_id: str,
     request: ProjectContextUpdate,
 ):
     return update_project_context(project_id, request.content)
+
+
+@app.get(
+    "/projects/{project_id}/context",
+    response_model=ProjectContextResponse,
+    status_code=200,
+)
+def read_project_endpoint(project_id: str):
+    return read_project(project_id)
 
 
 @app.put("/projects/{project_id}/logging")
@@ -876,24 +994,30 @@ def set_project_logging_endpoint(
     return set_project_logging(project_id, request.enabled)
 
 
-@app.post("/logs/daily")
+@app.post("/logs/daily", response_model=DailyLogResponse, status_code=200)
 def append_daily_log_endpoint(request: DailyLogAppendRequest):
     return append_daily_log(request.entry, request.project_id)
 
 
-@app.post("/handoffs")
+@app.post("/handoffs", response_model=HandoffResponse, status_code=200)
 def save_handoff_endpoint(request: HandoffSaveRequest):
     return save_handoff(request.title, request.content)
 
 
-@app.get("/read/{document_id}")
+@app.get("/read/{document_id}", response_model=ReadDocumentResponse, status_code=200)
 def read(document_id: str):
     return read_document(document_id)
 
 
 @app.get("/find/{name}")
 def find_and_read(name: str):
-    entry = find_document(name)
+    try:
+        entry = find_document(name)
+    except AmbiguousEntryNameError:
+        raise HTTPException(
+            status_code=409,
+            detail="Multiple documents match this name",
+        ) from None
 
     if entry is None:
         raise HTTPException(
@@ -904,7 +1028,7 @@ def find_and_read(name: str):
     return read_document(entry[0])
 
 
-@app.get("/search/{query}")
+@app.get("/search/{query}", response_model=SearchCoreResponse, status_code=200)
 def search(query: str):
     try:
         results = search_core(query)

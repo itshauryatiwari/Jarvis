@@ -10,6 +10,14 @@ class InvalidSearchQuery(ValueError):
     """Raised when an FTS5 MATCH expression has invalid query syntax."""
 
 
+class AmbiguousEntryNameError(LookupError):
+    """Raised when an exact entry name matches more than one indexed entry."""
+
+
+class RecoveryRequiredError(RuntimeError):
+    """Raised when rollback or compensation fails and state needs inspection."""
+
+
 class TaskProjectNotFoundError(LookupError):
     """Raised when a task references a project that does not exist."""
 
@@ -176,32 +184,63 @@ def update_indexed_document(entry_id, name, content):
 
     try:
         connection.execute("BEGIN IMMEDIATE")
+        _replace_indexed_content(connection, entry_id, name, content)
+        connection.commit()
 
+    except BaseException as operation_error:
+        _rollback_or_raise(connection, operation_error)
+        raise
+
+    finally:
+        connection.close()
+
+
+def _replace_indexed_content(connection, entry_id, name, content):
+    existing = connection.execute(
+        "SELECT 1 FROM entries WHERE id = ?",
+        (entry_id,),
+    ).fetchone()
+    if existing is None:
+        raise ValueError("Document is not registered in the Core Index")
+
+    connection.execute(
+        "DELETE FROM content_search WHERE entry_id = ?",
+        (entry_id,),
+    )
+    connection.execute(
+        """
+        INSERT INTO content_search (entry_id, name, content)
+        VALUES (?, ?, ?)
+        """,
+        (entry_id, name, content),
+    )
+
+
+def update_indexed_document_with_markdown(
+    entry_id,
+    name,
+    content,
+    write_markdown,
+):
+    """Serialize a canonical Markdown write and its FTS update in one DB lock."""
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
             "SELECT 1 FROM entries WHERE id = ?",
-            (entry_id,)
+            (entry_id,),
         ).fetchone()
-
         if existing is None:
             raise ValueError("Document is not registered in the Core Index")
 
-        connection.execute(
-            "DELETE FROM content_search WHERE entry_id = ?",
-            (entry_id,)
-        )
-
-        connection.execute(
-            """
-            INSERT INTO content_search (entry_id, name, content)
-            VALUES (?, ?, ?)
-            """,
-            (entry_id, name, content)
-        )
-
+        previous_content = write_markdown()
+        _replace_indexed_content(connection, entry_id, name, content)
         connection.commit()
+        return previous_content
 
-    except BaseException:
-        connection.rollback()
+    except BaseException as operation_error:
+        _rollback_or_raise(connection, operation_error)
         raise
 
     finally:
@@ -212,7 +251,7 @@ def _rollback_or_raise(connection, operation_error):
     try:
         connection.rollback()
     except Exception as rollback_error:
-        raise RuntimeError(
+        raise RecoveryRequiredError(
             "Database operation failed and transaction rollback failed; "
             "recovery is required"
         ) from rollback_error
@@ -233,7 +272,7 @@ def set_project_logging_enabled(project_id, enabled):
             try:
                 connection.rollback()
             except Exception as rollback_error:
-                raise RuntimeError(
+                raise RecoveryRequiredError(
                     "Database operation failed and transaction rollback failed; "
                     "recovery is required"
                 ) from rollback_error
@@ -387,13 +426,16 @@ def find_entry_by_name(name):
         SELECT id, type, name, location
         FROM entries
         WHERE name = ?
+        LIMIT 2
         """,
         (name,)
-    ).fetchone()
+    ).fetchall()
 
     connection.close()
 
-    return result
+    if len(result) > 1:
+        raise AmbiguousEntryNameError(name)
+    return result[0] if result else None
 
 def create_project_record(project_id, name, status, created_at):
     connection = get_connection()
@@ -451,8 +493,8 @@ def create_project_bundle(project_id, name, status, created_at, location, conten
             (project_id, name, content),
         )
         connection.commit()
-    except BaseException:
-        connection.rollback()
+    except BaseException as operation_error:
+        _rollback_or_raise(connection, operation_error)
         raise
     finally:
         connection.close()
@@ -513,8 +555,8 @@ def create_task_record(
             ),
         )
         connection.commit()
-    except BaseException:
-        connection.rollback()
+    except BaseException as operation_error:
+        _rollback_or_raise(connection, operation_error)
         raise
     finally:
         connection.close()
@@ -581,8 +623,8 @@ def update_task_status_record(task_id, status, updated_at):
         connection.commit()
         return updated_task
 
-    except BaseException:
-        connection.rollback()
+    except BaseException as operation_error:
+        _rollback_or_raise(connection, operation_error)
         raise
     finally:
         connection.close()

@@ -79,6 +79,53 @@ class ApiErrorTests(unittest.TestCase):
             "Document exists in Index but could not be found in storage",
         )
 
+    def test_find_unique_exact_name_returns_the_matching_document(self):
+        document_path = main.CORE_STORAGE_ROOT / "storage" / "markdown" / "unique.md"
+        document_path.parent.mkdir(parents=True)
+        document_path.write_text("unique document content", encoding="utf-8")
+        database.add_entry(
+            entry_id="unique_document",
+            entry_type="document",
+            name="Unique exact name",
+            location="storage/markdown/unique.md",
+        )
+
+        response = main.find_and_read("Unique exact name")
+
+        self.assertEqual(response["id"], "unique_document")
+        self.assertEqual(response["content"], "unique document content")
+
+    def test_find_duplicate_exact_name_returns_409_ambiguity(self):
+        for document_id, location in (
+            ("duplicate_document_one", "storage/markdown/duplicate-one.md"),
+            ("duplicate_document_two", "storage/markdown/duplicate-two.md"),
+        ):
+            database.add_entry(
+                entry_id=document_id,
+                entry_type="document",
+                name="Duplicate exact name",
+                location=location,
+            )
+
+        with self.assertRaises(HTTPException) as raised:
+            main.find_and_read("Duplicate exact name")
+
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(
+            raised.exception.detail,
+            "Multiple documents match this name",
+        )
+
+    def test_find_missing_exact_name_preserves_not_found_response(self):
+        with self.assertRaises(HTTPException) as raised:
+            main.find_and_read("Missing exact name")
+
+        self.assertEqual(raised.exception.status_code, 404)
+        self.assertEqual(
+            raised.exception.detail,
+            "Document not found in Core Index",
+        )
+
     def test_document_read_permission_error_returns_generic_403(self):
         document_path = main.CORE_STORAGE_ROOT / "storage" / "markdown" / "denied.md"
         document_path.parent.mkdir(parents=True)
@@ -121,6 +168,19 @@ class ApiErrorTests(unittest.TestCase):
         self.assertEqual(
             json.loads(response.body.decode("utf-8")),
             {"detail": "Invalid request parameters"},
+        )
+
+    def test_recovery_required_errors_return_http_500_with_marker(self):
+        handler = main.app.exception_handlers[main.RecoveryRequiredError]
+
+        response = asyncio.run(
+            handler(None, main.RecoveryRequiredError("transaction rollback failed"))
+        )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            json.loads(response.body.decode("utf-8")),
+            {"detail": "Recovery required: transaction rollback failed"},
         )
 
     def test_unexpected_database_errors_are_not_converted_to_client_errors(self):

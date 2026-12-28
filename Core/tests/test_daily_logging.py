@@ -197,7 +197,7 @@ class DailyLoggingTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_database_rollback_failure_is_explicit_and_markdown_is_compensated(self):
+    def test_database_rollback_failure_is_explicit_and_markdown_is_preserved(self):
         original_append_indexed_log = main.append_indexed_log
         original_get_connection = database.get_connection
 
@@ -227,11 +227,18 @@ class DailyLoggingTests(unittest.TestCase):
                 return original_append_indexed_log(**kwargs)
 
         with patch.object(main, "append_indexed_log", side_effect=fail_index_and_rollback):
-            with self.assertRaisesRegex(RuntimeError, "rollback failed.*recovery is required"):
+            with self.assertRaisesRegex(
+                main.RecoveryRequiredError,
+                "rollback failed.*recovery is required",
+            ):
                 main.append_daily_log("entry requiring recovery")
 
         day_files = list((self.storage_root / "storage" / "markdown").glob("daily-log-*.md"))
-        self.assertEqual(day_files, [])
+        self.assertEqual(len(day_files), 1)
+        self.assertIn(
+            "entry requiring recovery",
+            day_files[0].read_text(encoding="utf-8"),
+        )
 
 
 if __name__ == "__main__":

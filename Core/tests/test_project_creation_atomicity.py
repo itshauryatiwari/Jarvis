@@ -207,6 +207,51 @@ class ProjectCreationAtomicityTests(unittest.TestCase):
 
                 self.assert_no_project_state(project_id)
 
+    def test_database_rollback_failure_preserves_project_markdown_for_recovery(self):
+        original_get_connection = database.get_connection
+
+        class RollbackFailingConnection:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def execute(self, sql, parameters=()):
+                if sql.lstrip().upper().startswith("INSERT INTO CONTENT_SEARCH"):
+                    raise sqlite3.OperationalError("simulated index failure")
+                return self.connection.execute(sql, parameters)
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def rollback(self):
+                raise sqlite3.OperationalError("simulated rollback failure")
+
+        with patch.object(
+            database,
+            "get_connection",
+            side_effect=lambda: RollbackFailingConnection(original_get_connection()),
+        ):
+            with self.assertRaisesRegex(
+                main.RecoveryRequiredError,
+                "rollback failed.*recovery is required",
+            ):
+                main.create_project("Recovery Project")
+
+        context_file = (
+            main.CORE_STORAGE_ROOT
+            / "storage"
+            / "projects"
+            / "Recovery_Project"
+            / "context.md"
+        )
+        self.assertTrue(context_file.is_file())
+        self.assertEqual(
+            context_file.read_text(encoding="utf-8"),
+            "# Recovery Project\n\nProject context goes here.\n",
+        )
+        self.assertIsNone(database.get_project("project_recovery_project"))
+        self.assertIsNone(database.get_entry("project_recovery_project"))
+        self.assertEqual(self.row_count("content_search"), 0)
+
     def test_duplicate_existing_file_and_records_remain_unchanged(self):
         project_id = "project_existing_project"
         project_folder = main.CORE_STORAGE_ROOT / "storage" / "projects" / "Existing_Project"

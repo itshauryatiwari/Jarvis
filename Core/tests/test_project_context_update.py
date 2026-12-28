@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -55,6 +56,63 @@ class ProjectContextUpdateTests(unittest.TestCase):
             database.search_index(new_phrase)[0][0], self.project["id"]
         )
 
+    def test_concurrent_updates_serialize_markdown_and_index_writes(self):
+        first_content = "concurrent_first_marker"
+        second_content = "concurrent_second_marker"
+        first_writer_entered = threading.Event()
+        release_first_writer = threading.Event()
+        second_call_started = threading.Event()
+        second_writer_entered = threading.Event()
+        errors = []
+        original_atomic_write = main._atomic_write_text
+
+        def pause_first_write(file_path, content):
+            if content == first_content:
+                first_writer_entered.set()
+                if not release_first_writer.wait(timeout=5):
+                    raise TimeoutError("first context write was not released")
+            elif content == second_content:
+                second_writer_entered.set()
+            original_atomic_write(file_path, content)
+
+        def update(content, started_event=None):
+            if started_event is not None:
+                started_event.set()
+            try:
+                main.update_project_context(self.project["id"], content)
+            except Exception as error:
+                errors.append(error)
+
+        with patch.object(main, "_atomic_write_text", side_effect=pause_first_write):
+            first_thread = threading.Thread(target=update, args=(first_content,))
+            second_thread = threading.Thread(
+                target=update,
+                args=(second_content, second_call_started),
+            )
+            try:
+                first_thread.start()
+                self.assertTrue(first_writer_entered.wait(timeout=2))
+                second_thread.start()
+                self.assertTrue(second_call_started.wait(timeout=2))
+                self.assertFalse(second_writer_entered.wait(timeout=0.2))
+            finally:
+                release_first_writer.set()
+                if first_thread.ident is not None:
+                    first_thread.join(timeout=5)
+                if second_thread.ident is not None:
+                    second_thread.join(timeout=5)
+
+        self.assertFalse(first_thread.is_alive())
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self.context_file.read_text(encoding="utf-8"), second_content
+        )
+        self.assertEqual(
+            database.search_index(second_content)[0][0], self.project["id"]
+        )
+        self.assertEqual(database.search_index(first_content), [])
+
     def test_empty_context_is_rejected(self):
         with self.assertRaises(HTTPException) as raised:
             main.update_project_context(self.project["id"], "   ")
@@ -74,10 +132,14 @@ class ProjectContextUpdateTests(unittest.TestCase):
             self.project["id"], self.project["name"], original_content
         )
 
+        def fail_after_markdown_write(entry_id, name, content, write_markdown):
+            write_markdown()
+            raise RuntimeError("simulated index failure")
+
         with patch.object(
             main,
-            "update_indexed_document",
-            side_effect=RuntimeError("simulated index failure"),
+            "update_indexed_document_with_markdown",
+            side_effect=fail_after_markdown_write,
         ):
             with self.assertRaises(RuntimeError):
                 main.update_project_context(
@@ -129,13 +191,19 @@ class ProjectContextUpdateTests(unittest.TestCase):
             raise OSError("simulated rollback failure")
 
         with patch.object(main, "_atomic_write_text", side_effect=fail_both_writes):
+            def fail_after_markdown_write(
+                entry_id, name, content, write_markdown
+            ):
+                write_markdown()
+                raise RuntimeError("simulated index failure")
+
             with patch.object(
                 main,
-                "update_indexed_document",
-                side_effect=RuntimeError("simulated index failure"),
+                "update_indexed_document_with_markdown",
+                side_effect=fail_after_markdown_write,
             ):
                 with self.assertRaisesRegex(
-                    RuntimeError, "rollback also failed"
+                    main.RecoveryRequiredError, "rollback also failed"
                 ):
                     main.update_project_context(
                         self.project["id"], "replacement_context_phrase"
@@ -147,6 +215,46 @@ class ProjectContextUpdateTests(unittest.TestCase):
             "replacement_context_phrase",
         )
         self.assertEqual(len(database.search_index(original_content)), 1)
+
+    def test_database_rollback_failure_preserves_markdown_for_recovery(self):
+        original_content = "original_context_phrase"
+        replacement_content = "replacement_context_phrase"
+        self.context_file.write_text(original_content, encoding="utf-8")
+        database.update_indexed_document(
+            self.project["id"], self.project["name"], original_content
+        )
+
+        original_get_connection = database.get_connection
+
+        class RollbackFailingConnection:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def rollback(self):
+                raise OSError("simulated database rollback failure")
+
+        with patch.object(
+            database,
+            "get_connection",
+            side_effect=lambda: RollbackFailingConnection(original_get_connection()),
+        ), patch.object(
+            database,
+            "_replace_indexed_content",
+            side_effect=RuntimeError("simulated index failure"),
+        ):
+            with self.assertRaisesRegex(
+                main.RecoveryRequiredError, "rollback failed.*recovery is required"
+            ):
+                main.update_project_context(self.project["id"], replacement_content)
+
+        self.assertEqual(
+            self.context_file.read_text(encoding="utf-8"), replacement_content
+        )
+        self.assertEqual(len(database.search_index(original_content)), 1)
+        self.assertEqual(database.search_index(replacement_content), [])
 
 
     def test_temporary_write_failure_does_not_leave_temp_files(self):

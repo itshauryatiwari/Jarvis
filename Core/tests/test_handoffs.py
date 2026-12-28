@@ -128,6 +128,44 @@ class HandoffTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_database_rollback_failure_preserves_handoff_markdown_for_recovery(self):
+        original_get_connection = database.get_connection
+
+        class RollbackFailingConnection:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def execute(self, query, parameters=()):
+                if query.lstrip().upper().startswith("INSERT INTO CONTENT_SEARCH"):
+                    raise sqlite3.OperationalError("simulated index failure")
+                return self.connection.execute(query, parameters)
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def rollback(self):
+                raise sqlite3.OperationalError("simulated rollback failure")
+
+        with patch.object(
+            database,
+            "get_connection",
+            side_effect=lambda: RollbackFailingConnection(original_get_connection()),
+        ):
+            with self.assertRaisesRegex(
+                main.RecoveryRequiredError,
+                "rollback failed.*recovery is required",
+            ):
+                self.save("Recovery Handoff", "preserve this Markdown")
+
+        handoff_files = list(
+            (self.storage_root / "storage" / "markdown").glob("handoff-*.md")
+        )
+        self.assertEqual(len(handoff_files), 1)
+        self.assertEqual(
+            handoff_files[0].read_text(encoding="utf-8"),
+            "# Recovery Handoff\n\npreserve this Markdown",
+        )
+
     def test_cleanup_failure_reports_possible_orphan(self):
         original_unlink = Path.unlink
 
