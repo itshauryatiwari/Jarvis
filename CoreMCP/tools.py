@@ -21,19 +21,21 @@ class ResourceResult(TypedDict):
     location: str
 
 
-class MarkdownReadResult(ResourceResult):
-    content: str
+class ReadResult(ResourceResult):
+    # Single flat shape for both read variants (Markdown: content; Folder:
+    # children). A plain TypedDict keeps the MCP SDK from wrapping the
+    # result in {"result": ...} the way a union return annotation does,
+    # so structured_content matches the Core API response exactly.
+    content: NotRequired[str]
+    children: NotRequired[list[FolderTreeItem]]
 
 
 class FolderTreeItem(ResourceResult, total=False):
     children: list[FolderTreeItem]
 
 
-class FolderReadResult(ResourceResult):
-    children: list[FolderTreeItem]
-
-
-ReadResult = MarkdownReadResult | FolderReadResult
+class MarkdownReadResult(ResourceResult):
+    content: str
 
 
 class SearchResult(TypedDict):
