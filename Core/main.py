@@ -1,6 +1,7 @@
 from pathlib import Path
 import tempfile
 import os
+import shutil
 import threading
 from datetime import datetime
 from uuid import uuid4
@@ -41,6 +42,10 @@ from index.database import (
     create_task_record,
     get_tasks_for_project,
     update_task_status_record,
+    delete_resource_records,
+    ResourceNotFoundError,
+    ResourceTypeMismatchError,
+    ResourceRelationshipError,
 )
 
 
@@ -54,7 +59,7 @@ class ProjectContextUpdate(BaseModel):
     content: str
 
 
-class DailyLogAppendRequest(BaseModel):
+class LogAppendRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     entry: str
@@ -151,13 +156,39 @@ class TaskResponse(BaseModel):
     level: int
 
 
-class DailyLogResponse(BaseModel):
+class LogAppendResponse(BaseModel):
     id: str
     type: Literal["daily_log", "project_daily_log"]
     name: str
     location: str
     timestamp: str
     content: str
+
+
+class DeleteResourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: Literal[
+        "project",
+        "task",
+        "document",
+        "handoff",
+        "daily_log",
+        "project_daily_log",
+    ]
+    resource_id: str = Field(min_length=1)
+
+    @field_validator("resource_id")
+    @classmethod
+    def resource_id_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Resource ID cannot be empty")
+        return value
+
+
+class DeleteResourceResponse(BaseModel):
+    resource_type: str
+    resource_id: str
 
 
 class HandoffResponse(BaseModel):
@@ -192,7 +223,7 @@ def set_project_logging(project_id: str, enabled: bool):
     return {"project_id": project_id, "logging_enabled": result}
 
 
-def append_daily_log(entry: str, project_id: str | None = None):
+def append_log(entry: str, project_id: str | None = None):
     if not isinstance(entry, str) or not entry.strip():
         raise HTTPException(status_code=400, detail="Log entry cannot be empty")
     if project_id is not None and (
@@ -660,6 +691,243 @@ def _resolve_document_path(location: str) -> Path:
     return resolved_path
 
 
+def _resolve_deletion_path(location: str) -> Path:
+    """Resolve an indexed path for deletion without following parent symlinks."""
+    _resolve_document_path(location)
+    candidate = _lexical_resource_path(location)
+    root = Path(os.path.abspath(CORE_STORAGE_ROOT))
+    relative_path = candidate.relative_to(root)
+    current = root
+    for component in relative_path.parts[:-1]:
+        current = current / component
+        is_junction = getattr(current, "is_junction", None)
+        if current.is_symlink() or (is_junction is not None and is_junction()):
+            raise HTTPException(
+                status_code=403,
+                detail="Access to this resource path is forbidden",
+            )
+    return candidate
+
+
+def _lexical_resource_path(location: str) -> Path:
+    """Return the normalized stored path without following its final symlink."""
+    stored_path = Path(location)
+    root = Path(os.path.abspath(CORE_STORAGE_ROOT))
+    candidate = stored_path if stored_path.is_absolute() else root / stored_path
+    candidate = Path(os.path.abspath(candidate))
+
+    try:
+        relative_path = candidate.relative_to(root)
+    except ValueError:
+        raise HTTPException(
+            status_code=403,
+            detail="Access to this resource path is forbidden",
+        ) from None
+
+    return candidate
+
+
+class _StagedResourceFiles:
+    def __init__(self):
+        self.entry_ids = set()
+        self._moves = []
+
+    @staticmethod
+    def _exists(path: Path) -> bool:
+        return path.exists() or path.is_symlink()
+
+    def stage(self, path: Path, *, directory: bool = False) -> None:
+        if not self._exists(path):
+            return
+        if directory and not path.is_dir():
+            raise HTTPException(
+                status_code=409,
+                detail="Project storage directory is not a directory",
+            )
+        if not directory and path.is_dir():
+            raise HTTPException(
+                status_code=409,
+                detail="Indexed resource path is a directory",
+            )
+
+        staged_path = path.with_name(
+            f".{path.name}.jarvis-delete-{uuid4().hex}"
+        )
+        os.replace(path, staged_path)
+        self._moves.append((path, staged_path, directory))
+
+    def restore(self) -> None:
+        for original_path, staged_path, _directory in reversed(self._moves):
+            if not self._exists(staged_path):
+                continue
+            if self._exists(original_path):
+                raise FileExistsError(
+                    f"Cannot restore staged resource over {original_path}"
+                )
+            os.replace(staged_path, original_path)
+
+    def finalize(self) -> None:
+        for _original_path, staged_path, directory in self._moves:
+            if directory:
+                shutil.rmtree(staged_path)
+            else:
+                staged_path.unlink(missing_ok=True)
+
+
+def _stage_resource_storage(plan):
+    staged = _StagedResourceFiles()
+    rows_by_id = {row[0]: row for row in plan["entries"]}
+    selected_ids = set(plan["entry_ids"])
+
+    try:
+        if plan["resource_type"] == "project":
+            root_entry = plan["root_entry"]
+            context_path = _resolve_deletion_path(root_entry[3])
+            if context_path.name != "context.md":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Project context path is inconsistent",
+                )
+            project_directory = context_path.parent
+            projects_root = Path(
+                os.path.abspath(CORE_STORAGE_ROOT / "storage" / "projects")
+            )
+            try:
+                relative_directory = project_directory.relative_to(projects_root)
+            except ValueError:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Project storage path is forbidden",
+                ) from None
+            if not relative_directory.parts:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Project storage path is forbidden",
+                )
+
+            normalized_context = root_entry[3].replace("\\", "/")
+            if Path(root_entry[3]).is_absolute():
+                project_prefix = None
+            else:
+                project_prefix = normalized_context.rsplit("/", 1)[0].rstrip("/") + "/"
+
+            for row in plan["entries"]:
+                if row[1] == "daily_log" and _lexical_resource_path(
+                    row[3]
+                ).is_relative_to(project_directory):
+                    raise ResourceRelationshipError(
+                        "Global daily-log storage is inside the project directory"
+                    )
+
+            for row in plan["entries"]:
+                if row[1] == "daily_log":
+                    continue
+                normalized_location = row[3].replace("\\", "/")
+                belongs_by_path = bool(
+                    project_prefix and normalized_location.startswith(project_prefix)
+                )
+                if not belongs_by_path:
+                    candidate = _lexical_resource_path(row[3])
+                    belongs_by_path = candidate.is_relative_to(project_directory)
+                if belongs_by_path:
+                    selected_ids.add(row[0])
+
+            staged.entry_ids.update(selected_ids)
+            outside_paths = {}
+            for entry_id in selected_ids:
+                row = rows_by_id.get(entry_id)
+                if row is None:
+                    continue
+                lexical_path = _lexical_resource_path(row[3])
+                if lexical_path.is_relative_to(project_directory):
+                    continue
+                path = _resolve_deletion_path(row[3])
+                outside_paths.setdefault(os.path.normcase(str(path)), path)
+
+            for path_key, path in outside_paths.items():
+                for row in plan["entries"]:
+                    if row[0] in selected_ids:
+                        continue
+                    try:
+                        other_path = _resolve_deletion_path(row[3])
+                    except HTTPException:
+                        continue
+                    if os.path.normcase(str(other_path)) == path_key:
+                        raise ResourceRelationshipError(
+                            "Project child storage is also referenced by an unrelated resource"
+                        )
+                staged.stage(path)
+
+            staged.stage(project_directory, directory=True)
+        elif plan["resource_type"] != "task":
+            root_entry = plan["root_entry"]
+            path = _resolve_deletion_path(root_entry[3])
+            path_key = os.path.normcase(str(path))
+            for row in plan["entries"]:
+                if row[0] == root_entry[0]:
+                    continue
+                try:
+                    other_path = _resolve_deletion_path(row[3])
+                except HTTPException:
+                    continue
+                if os.path.normcase(str(other_path)) == path_key:
+                    raise ResourceRelationshipError(
+                        "Resource storage is also referenced by another indexed resource"
+                    )
+            staged.entry_ids.add(root_entry[0])
+            staged.stage(path)
+        return staged
+    except BaseException:
+        try:
+            staged.restore()
+        except Exception as restore_error:
+            raise RecoveryRequiredError(
+                "Resource deletion staging failed and filesystem rollback was "
+                "incomplete; recovery is required"
+            ) from restore_error
+        raise
+
+
+def delete_resource(resource_type: str, resource_id: str):
+    supported_types = {
+        "project",
+        "task",
+        "document",
+        "handoff",
+        "daily_log",
+        "project_daily_log",
+    }
+    if resource_type not in supported_types:
+        raise HTTPException(status_code=400, detail="Unsupported resource type")
+    if not isinstance(resource_id, str) or not resource_id.strip():
+        raise HTTPException(status_code=400, detail="Resource ID cannot be empty")
+
+    try:
+        return delete_resource_records(
+            resource_type,
+            resource_id,
+            _stage_resource_storage,
+        )
+    except HTTPException:
+        raise
+    except ResourceNotFoundError:
+        raise HTTPException(status_code=404, detail="Resource not found") from None
+    except ResourceTypeMismatchError:
+        raise HTTPException(status_code=404, detail="Resource not found") from None
+    except ResourceRelationshipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except PermissionError:
+        raise HTTPException(
+            status_code=403,
+            detail="Resource storage is not accessible",
+        ) from None
+    except OSError:
+        raise HTTPException(
+            status_code=500,
+            detail="Resource deletion failed",
+        ) from None
+
+
 def _cleanup_project_attempt_files(
     context_file: Path,
     context_file_created: bool,
@@ -994,9 +1262,18 @@ def set_project_logging_endpoint(
     return set_project_logging(project_id, request.enabled)
 
 
-@app.post("/logs/daily", response_model=DailyLogResponse, status_code=200)
-def append_daily_log_endpoint(request: DailyLogAppendRequest):
-    return append_daily_log(request.entry, request.project_id)
+@app.post("/logs", response_model=LogAppendResponse, status_code=200)
+def append_log_endpoint(request: LogAppendRequest):
+    return append_log(request.entry, request.project_id)
+
+
+@app.delete(
+    "/resources",
+    response_model=DeleteResourceResponse,
+    status_code=200,
+)
+def delete_resource_endpoint(request: DeleteResourceRequest):
+    return delete_resource(request.resource_type, request.resource_id)
 
 
 @app.post("/handoffs", response_model=HandoffResponse, status_code=200)

@@ -17,6 +17,27 @@ Jarvis/
 
 The storage path constants are centralized in `storage_config.py`. FastAPI startup initializes the standard storage directories, and the database connection creates its `index/` parent when needed. The repository `.gitignore` excludes all of `CoreStorage/`; do not add persistent user data there to Git. Tests override both the database path and storage root to use temporary directories.
 
+## Semantic API commands
+
+The V0 semantic command set contains ten commands:
+
+| Command | HTTP route |
+| --- | --- |
+| `search_core` | `GET /search/{query}` |
+| `read_project` | `GET /projects/{project_id}/context` |
+| `update_project_context` | `PUT /projects/{project_id}/context` |
+| `create_project` | `POST /projects` |
+| `create_task` | `POST /projects/{project_id}/tasks` |
+| `update_task_status` | `PUT /tasks/{task_id}/status` |
+| `append_log` | `POST /logs` |
+| `save_handoff` | `POST /handoffs` |
+| `read_document` | `GET /read/{document_id}` |
+| `delete_resource` | `DELETE /resources` |
+
+`append_log` accepts `entry` and an optional `project_id`. Without a project ID it appends to the global local-timezone daily log. With a project ID it appends to that project's daily log only when project logging is enabled; this setting does not affect project context or documents.
+
+`delete_resource` accepts only `resource_type` and the resource's stable `resource_id`; it does not accept a filesystem path or SQL. Supported resource types are `project`, `task`, `document`, `handoff`, `daily_log`, and `project_daily_log`. File-backed documents are indexed as `document`; `file` is not a separate resource type. Deleting a task includes its task descendants. Deleting a project removes its indexed child resources, associated tasks, and project logs while preserving global daily logs and unrelated resources. Deleting an individual document or handoff affects only that resource; a deletion is rejected if it would break an indexed parent relationship or another resource's shared storage reference. Markdown and database/index updates use staged filesystem operations and transactional SQLite changes; incomplete rollback or post-commit cleanup is reported as requiring recovery.
+
 ## Runtime requirements
 
 Use 64-bit CPython **3.14.6**, which is the version recorded in the existing `.venv/pyvenv.cfg`. The pinned FastAPI and Uvicorn releases require Python 3.10 or newer; 3.14.6 is the project's configured target. The Python `sqlite3` module must be built with SQLite FTS5 support because database initialization creates an FTS5 virtual table.

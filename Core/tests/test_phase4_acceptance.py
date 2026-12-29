@@ -71,7 +71,7 @@ class Phase4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 async with main.app.router.lifespan_context(main.app):
                     status, global_log = await asgi_request(
                         "POST",
-                        "/logs/daily",
+                        "/logs",
                         {"entry": "Global marker phase4global"},
                     )
                     self.assertEqual(status, 200)
@@ -100,7 +100,7 @@ class Phase4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
                     status, disabled_log = await asgi_request(
                         "POST",
-                        "/logs/daily",
+                        "/logs",
                         {"entry": "must not write", "project_id": project_id},
                     )
                     self.assertEqual(status, 409)
@@ -116,7 +116,7 @@ class Phase4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
                     status, project_log = await asgi_request(
                         "POST",
-                        "/logs/daily",
+                        "/logs",
                         {"entry": "Project marker phase4project", "project_id": project_id},
                     )
                     self.assertEqual(status, 200)
@@ -138,7 +138,7 @@ class Phase4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
                     status, disabled_again = await asgi_request(
                         "POST",
-                        "/logs/daily",
+                        "/logs",
                         {"entry": "must remain disabled", "project_id": project_id},
                     )
                     self.assertEqual(status, 409)
@@ -211,7 +211,7 @@ class Phase4AcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
                     status, disabled_after_restart = await asgi_request(
                         "POST",
-                        "/logs/daily",
+                        "/logs",
                         {"entry": "setting persists disabled", "project_id": project_id},
                     )
                     self.assertEqual(status, 409)

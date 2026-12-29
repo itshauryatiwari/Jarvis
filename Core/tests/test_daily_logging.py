@@ -49,8 +49,8 @@ class DailyLoggingTests(unittest.TestCase):
         first_text = "First line\nSecond line\n\nFourth line"
         second_text = "later unique log phrase"
 
-        first = main.append_daily_log(first_text)
-        second = main.append_daily_log(second_text)
+        first = main.append_log(first_text)
+        second = main.append_log(second_text)
 
         self.assertEqual(first["type"], "daily_log")
         self.assertIn("+05:30", first["timestamp"])
@@ -85,14 +85,14 @@ class DailyLoggingTests(unittest.TestCase):
             connection.close()
 
         with self.assertRaises(HTTPException) as disabled:
-            main.append_daily_log("should not be written", project_id)
+            main.append_log("should not be written", project_id)
         self.assertEqual(disabled.exception.status_code, 409)
         self.assertFalse(
             (self.storage_root / "storage" / "projects" / "Daily_Log_Project" / "logs").exists()
         )
 
         self.assertEqual(main.set_project_logging(project_id, True)["logging_enabled"], True)
-        project_log = main.append_daily_log("project log phrase", project_id)
+        project_log = main.append_log("project log phrase", project_id)
         project_path = self.storage_root / project_log["location"]
         self.assertTrue(project_path.is_file())
         self.assertIn(project_id, project_log["id"])
@@ -104,7 +104,7 @@ class DailyLoggingTests(unittest.TestCase):
 
         self.assertEqual(main.set_project_logging(project_id, False)["logging_enabled"], False)
         with self.assertRaises(HTTPException) as disabled_again:
-            main.append_daily_log("not appended", project_id)
+            main.append_log("not appended", project_id)
         self.assertEqual(disabled_again.exception.status_code, 409)
         self.assertEqual(context_path.read_text(encoding="utf-8"), "context remains available")
         self.assertEqual(main.read_document(project_id)["content"], "context remains available")
@@ -127,11 +127,11 @@ class DailyLoggingTests(unittest.TestCase):
         for entry in ("", "   ", None):
             with self.subTest(entry=entry):
                 with self.assertRaises(HTTPException) as raised:
-                    main.append_daily_log(entry)
+                    main.append_log(entry)
                 self.assertEqual(raised.exception.status_code, 400)
 
         with self.assertRaises(HTTPException) as missing:
-            main.append_daily_log("valid entry", "project_missing")
+            main.append_log("valid entry", "project_missing")
         self.assertEqual(missing.exception.status_code, 404)
 
         with self.assertRaises(HTTPException) as invalid_setting:
@@ -144,7 +144,7 @@ class DailyLoggingTests(unittest.TestCase):
 
     def test_database_failure_after_markdown_append_rolls_back_only_new_block(self):
         original_append_indexed_log = main.append_indexed_log
-        first = main.append_daily_log("preserved earlier entry")
+        first = main.append_log("preserved earlier entry")
         log_path = self.storage_root / first["location"]
         before = log_path.read_bytes()
 
@@ -160,7 +160,7 @@ class DailyLoggingTests(unittest.TestCase):
 
         with patch.object(main, "append_indexed_log", side_effect=fail_after_markdown):
             with self.assertRaises(sqlite3.OperationalError):
-                main.append_daily_log("must be rolled back")
+                main.append_log("must be rolled back")
 
         self.assertEqual(log_path.read_bytes(), before)
         self.assertNotIn(b"must be rolled back", log_path.read_bytes())
@@ -182,7 +182,7 @@ class DailyLoggingTests(unittest.TestCase):
 
         with patch.object(main, "append_indexed_log", side_effect=fail_after_markdown):
             with self.assertRaises(sqlite3.OperationalError):
-                main.append_daily_log("first append rolls back")
+                main.append_log("first append rolls back")
 
         day_files = list((self.storage_root / "storage" / "markdown").glob("daily-log-*.md"))
         self.assertEqual(day_files, [])
@@ -231,7 +231,7 @@ class DailyLoggingTests(unittest.TestCase):
                 main.RecoveryRequiredError,
                 "rollback failed.*recovery is required",
             ):
-                main.append_daily_log("entry requiring recovery")
+                main.append_log("entry requiring recovery")
 
         day_files = list((self.storage_root / "storage" / "markdown").glob("daily-log-*.md"))
         self.assertEqual(len(day_files), 1)

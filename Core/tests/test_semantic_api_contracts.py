@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,7 +63,7 @@ async def asgi_request(method, url, body=None):
 
 
 class SemanticApiContractTests(unittest.IsolatedAsyncioTestCase):
-    async def test_nine_semantic_commands_return_frozen_response_shapes(self):
+    async def test_ten_semantic_commands_return_contract_response_shapes(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_root = Path(temporary_directory)
             isolated_storage = temporary_root / "CoreStorage"
@@ -131,7 +132,7 @@ class SemanticApiContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(updated_task["status"], "in_progress")
 
                     status, log = await asgi_request(
-                        "POST", "/logs/daily", {"entry": "Contract log"}
+                        "POST", "/logs", {"entry": "Contract log"}
                     )
                     self.assertEqual(status, 200)
                     self.assertEqual(
@@ -156,6 +157,18 @@ class SemanticApiContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         set(document), {"id", "type", "name", "location", "content"}
                     )
+
+                    status, deleted = await asgi_request(
+                        "DELETE",
+                        "/resources",
+                        {"resource_type": "handoff", "resource_id": handoff["id"]},
+                    )
+                    self.assertEqual(status, 200)
+                    self.assertEqual(
+                        deleted,
+                        {"resource_type": "handoff", "resource_id": handoff["id"]},
+                    )
+                    self.assertIsNone(database.get_entry(handoff["id"]))
 
                     status, search = await asgi_request(
                         "GET", "/search/semanticcontractmarker"
@@ -241,6 +254,68 @@ class SemanticApiContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(status, 403)
                     self.assertEqual(
                         body, {"detail": "Access to this document path is forbidden"}
+                    )
+
+    async def test_delete_resource_rollback_failure_returns_recovery_required(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_root = Path(temporary_directory)
+            isolated_storage = temporary_root / "CoreStorage"
+            with patch.object(
+                database, "DATABASE_PATH", temporary_root / "index" / "core.db"
+            ), patch.object(main, "CORE_STORAGE_ROOT", isolated_storage):
+                async with main.app.router.lifespan_context(main.app):
+                    markdown_path = isolated_storage / "storage" / "markdown" / "delete.md"
+                    markdown_path.parent.mkdir(parents=True, exist_ok=True)
+                    markdown_path.write_text("preserve on recovery", encoding="utf-8")
+                    database.add_entry(
+                        "recovery_document",
+                        "document",
+                        "Recovery document",
+                        "storage/markdown/delete.md",
+                    )
+                    database.index_document(
+                        "recovery_document",
+                        "Recovery document",
+                        "preserve on recovery",
+                    )
+
+                    original_get_connection = database.get_connection
+
+                    class CommitAndRollbackFailingConnection:
+                        def __init__(self, connection):
+                            self.connection = connection
+
+                        def __getattr__(self, name):
+                            return getattr(self.connection, name)
+
+                        def commit(self):
+                            raise sqlite3.OperationalError("simulated commit failure")
+
+                        def rollback(self):
+                            raise sqlite3.OperationalError("simulated rollback failure")
+
+                    with patch.object(
+                        database,
+                        "get_connection",
+                        side_effect=lambda: CommitAndRollbackFailingConnection(
+                            original_get_connection()
+                        ),
+                    ):
+                        status, body = await asgi_request(
+                            "DELETE",
+                            "/resources",
+                            {
+                                "resource_type": "document",
+                                "resource_id": "recovery_document",
+                            },
+                        )
+
+                    self.assertEqual(status, 500)
+                    self.assertTrue(body["detail"].startswith("Recovery required:"))
+                    self.assertTrue(markdown_path.is_file())
+                    self.assertEqual(
+                        markdown_path.read_text(encoding="utf-8"),
+                        "preserve on recovery",
                     )
 
     async def test_semantic_command_errors_keep_http_contracts(self):
@@ -333,14 +408,14 @@ class SemanticApiContractTests(unittest.IsolatedAsyncioTestCase):
 
                     # Daily-log and handoff validation/not-found responses.
                     status, body = await asgi_request(
-                        "POST", "/logs/daily", {"entry": ""}
+                        "POST", "/logs", {"entry": ""}
                     )
                     self.assertEqual(status, 400)
                     self.assertEqual(body, {"detail": "Log entry cannot be empty"})
 
                     status, body = await asgi_request(
                         "POST",
-                        "/logs/daily",
+                        "/logs",
                         {"entry": "valid entry", "project_id": "missing_project"},
                     )
                     self.assertEqual(status, 404)
@@ -355,6 +430,30 @@ class SemanticApiContractTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         body, {"detail": "Handoff title cannot be empty"}
                     )
+
+                    status, body = await asgi_request(
+                        "DELETE",
+                        "/resources",
+                        {"resource_type": "task", "resource_id": "missing_task"},
+                    )
+                    self.assertEqual(status, 404)
+                    self.assertEqual(body, {"detail": "Resource not found"})
+
+                    status, body = await asgi_request(
+                        "DELETE",
+                        "/resources",
+                        {"resource_type": "unknown", "resource_id": "any_id"},
+                    )
+                    self.assertEqual(status, 400)
+                    self.assertEqual(body, {"detail": "Invalid request parameters"})
+
+                    status, body = await asgi_request(
+                        "DELETE",
+                        "/resources",
+                        {"resource_type": "file", "resource_id": "file_id"},
+                    )
+                    self.assertEqual(status, 400)
+                    self.assertEqual(body, {"detail": "Invalid request parameters"})
 
                     # Generic document reading: missing IDs and forbidden paths.
                     status, body = await asgi_request("GET", "/read/missing_document")

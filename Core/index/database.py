@@ -36,6 +36,18 @@ class ProjectLoggingDisabledError(ValueError):
     """Raised when a project log is appended while project logging is disabled."""
 
 
+class ResourceNotFoundError(LookupError):
+    """Raised when a resource ID does not exist for deletion."""
+
+
+class ResourceTypeMismatchError(LookupError):
+    """Raised when a resource ID exists but does not match its requested type."""
+
+
+class ResourceRelationshipError(ValueError):
+    """Raised when deletion would leave an invalid resource relationship."""
+
+
 def get_connection():
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH)
@@ -644,6 +656,218 @@ def get_project(project_id):
     connection.close()
 
     return result
+
+
+def _entry_descendants(entries, root_id):
+    children_by_parent = {}
+    for entry in entries:
+        children_by_parent.setdefault(entry[4], []).append(entry[0])
+
+    descendants = set()
+    pending = [root_id]
+    while pending:
+        current_id = pending.pop()
+        if current_id in descendants:
+            continue
+        descendants.add(current_id)
+        pending.extend(children_by_parent.get(current_id, ()))
+    return descendants
+
+
+def _task_deletion_order(task_rows, roots, required_project_id=None):
+    tasks_by_id = {row[0]: row for row in task_rows}
+    children_by_parent = {}
+    for row in task_rows:
+        children_by_parent.setdefault(row[2], []).append(row[0])
+
+    selected = set()
+    active = set()
+    ordered = []
+
+    def visit(task_id):
+        if task_id in active:
+            raise ResourceRelationshipError(
+                "Task hierarchy contains a cycle and cannot be deleted safely"
+            )
+        if task_id in selected:
+            return
+        row = tasks_by_id.get(task_id)
+        if row is None:
+            return
+        if required_project_id is not None and row[1] != required_project_id:
+            raise ResourceRelationshipError(
+                "Task hierarchy crosses a project boundary"
+            )
+
+        active.add(task_id)
+        for child_id in children_by_parent.get(task_id, ()):
+            visit(child_id)
+        active.remove(task_id)
+        selected.add(task_id)
+        ordered.append(task_id)
+
+    for root_id in roots:
+        visit(root_id)
+    return ordered
+
+
+def delete_resource_records(resource_type, resource_id, stage_storage):
+    """Delete indexed/database records while staged Markdown can be restored."""
+    supported_entry_types = {
+        "document",
+        "handoff",
+        "daily_log",
+        "project_daily_log",
+        "project",
+    }
+    if resource_type not in supported_entry_types | {"task"}:
+        raise ResourceTypeMismatchError(resource_type)
+
+    connection = get_connection()
+    staged_storage = None
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        all_entries = connection.execute(
+            "SELECT id, type, name, location, parent_id, metadata FROM entries"
+        ).fetchall()
+        all_tasks = connection.execute(
+            "SELECT id, project_id, parent_task_id FROM tasks"
+        ).fetchall()
+        project_record = None
+        root_entry = None
+        entry_ids = set()
+        task_ids = []
+
+        if resource_type == "task":
+            task_by_id = {row[0]: row for row in all_tasks}
+            task = task_by_id.get(resource_id)
+            if task is None:
+                raise ResourceNotFoundError(resource_id)
+            task_ids = _task_deletion_order(
+                all_tasks,
+                [resource_id],
+                required_project_id=task[1],
+            )
+        else:
+            entry_by_id = {row[0]: row for row in all_entries}
+            root_entry = entry_by_id.get(resource_id)
+            if root_entry is None:
+                raise ResourceNotFoundError(resource_id)
+            if root_entry[1] != resource_type:
+                raise ResourceTypeMismatchError(resource_type)
+
+            if resource_type == "project":
+                project_record = connection.execute(
+                    "SELECT id FROM projects WHERE id = ?",
+                    (resource_id,),
+                ).fetchone()
+                if project_record is None:
+                    raise ResourceRelationshipError(
+                        "Project index and project record are inconsistent"
+                    )
+                entry_ids = _entry_descendants(all_entries, resource_id)
+                global_log_ids = {
+                    row[0] for row in all_entries if row[1] == "daily_log"
+                }
+                entry_ids.difference_update(global_log_ids)
+                log_prefix = f"project_daily_log_{resource_id}_"
+                entry_ids.update(
+                    row[0]
+                    for row in all_entries
+                    if row[1] == "project_daily_log" and row[0].startswith(log_prefix)
+                )
+                project_task_ids = [
+                    row[0] for row in all_tasks if row[1] == resource_id
+                ]
+                project_task_id_set = set(project_task_ids)
+                cross_project_children = [
+                    row[0]
+                    for row in all_tasks
+                    if row[2] in project_task_id_set and row[1] != resource_id
+                ]
+                if cross_project_children:
+                    raise ResourceRelationshipError(
+                        "Project tasks are referenced by tasks in another project"
+                    )
+                task_ids = _task_deletion_order(
+                    all_tasks,
+                    project_task_ids,
+                    required_project_id=resource_id,
+                )
+            else:
+                if any(row[4] == resource_id for row in all_entries):
+                    raise ResourceRelationshipError(
+                        "Resource has child entries and cannot be deleted individually"
+                    )
+                entry_ids = {resource_id}
+
+        plan = {
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "root_entry": root_entry,
+            "project_record": project_record,
+            "entries": all_entries,
+            "entry_ids": entry_ids,
+            "task_ids": task_ids,
+        }
+        staged_storage = stage_storage(plan)
+        entry_ids.update(staged_storage.entry_ids)
+        if resource_type == "project" and any(
+            row[1] == "daily_log" and row[4] in entry_ids for row in all_entries
+        ):
+            raise ResourceRelationshipError(
+                "Global daily-log records reference project resources"
+            )
+
+        for task_id in task_ids:
+            connection.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+
+        for entry_id in entry_ids:
+            connection.execute(
+                "DELETE FROM content_search WHERE entry_id = ?",
+                (entry_id,),
+            )
+            connection.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
+
+        if resource_type == "project":
+            connection.execute("DELETE FROM projects WHERE id = ?", (resource_id,))
+
+        connection.commit()
+    except BaseException as operation_error:
+        rollback_error = None
+        try:
+            connection.rollback()
+        except Exception as exc:
+            rollback_error = exc
+
+        restore_error = None
+        if staged_storage is not None:
+            try:
+                staged_storage.restore()
+            except Exception as exc:
+                restore_error = exc
+
+        if rollback_error is not None or restore_error is not None:
+            cause = rollback_error or restore_error
+            raise RecoveryRequiredError(
+                "Resource deletion failed and database or filesystem rollback was "
+                "incomplete; recovery is required"
+            ) from cause
+        raise
+    finally:
+        connection.close()
+
+    if staged_storage is not None:
+        try:
+            staged_storage.finalize()
+        except Exception as cleanup_error:
+            raise RecoveryRequiredError(
+                "Database deletion committed but staged storage cleanup failed; "
+                "recovery is required"
+            ) from cleanup_error
+
+    return {"resource_type": resource_type, "resource_id": resource_id}
 
 if __name__ == "__main__":
     initialize_database()

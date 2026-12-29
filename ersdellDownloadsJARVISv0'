@@ -1,0 +1,489 @@
+warning: in the working copy of 'Core/README.md', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Core/index/database.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Core/main.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Core/tests/test_daily_logging.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Core/tests/test_phase4_acceptance.py', LF will be replaced by CRLF the next time Git touches it
+warning: in the working copy of 'Core/tests/test_semantic_api_contracts.py', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/Core/README.md b/Core/README.md[m
+[1mindex 76495af..8278092 100644[m
+[1m--- a/Core/README.md[m
+[1m+++ b/Core/README.md[m
+[36m@@ -17,6 +17,27 @@[m [mJarvis/[m
+ [m
+ The storage path constants are centralized in `storage_config.py`. FastAPI startup initializes the standard storage directories, and the database connection creates its `index/` parent when needed. The repository `.gitignore` excludes all of `CoreStorage/`; do not add persistent user data there to Git. Tests override both the database path and storage root to use temporary directories.[m
+ [m
+[32m+[m[32m## Semantic API commands[m
+[32m+[m
+[32m+[m[32mThe V0 semantic command set contains ten commands:[m
+[32m+[m
+[32m+[m[32m| Command | HTTP route |[m
+[32m+[m[32m| --- | --- |[m
+[32m+[m[32m| `search_core` | `GET /search/{query}` |[m
+[32m+[m[32m| `read_project` | `GET /projects/{project_id}/context` |[m
+[32m+[m[32m| `update_project_context` | `PUT /projects/{project_id}/context` |[m
+[32m+[m[32m| `create_project` | `POST /projects` |[m
+[32m+[m[32m| `create_task` | `POST /projects/{project_id}/tasks` |[m
+[32m+[m[32m| `update_task_status` | `PUT /tasks/{task_id}/status` |[m
+[32m+[m[32m| `append_log` | `POST /logs` |[m
+[32m+[m[32m| `save_handoff` | `POST /handoffs` |[m
+[32m+[m[32m| `read_document` | `GET /read/{document_id}` |[m
+[32m+[m[32m| `delete_resource` | `DELETE /resources` |[m
+[32m+[m
+[32m+[m[32m`append_log` accepts `entry` and an optional `project_id`. Without a project ID it appends to the global local-timezone daily log. With a project ID it appends to that project's daily log only when project logging is enabled; this setting does not affect project context or documents.[m
+[32m+[m
+[32m+[m[32m`delete_resource` accepts only `resource_type` and the resource's stable `resource_id`; it does not accept a filesystem path or SQL. Supported resource types are `project`, `task`, `document`, `file`, `handoff`, `daily_log`, and `project_daily_log`. Deleting a task includes its task descendants. Deleting a project removes its indexed child resources, associated tasks, and project logs while preserving global daily logs and unrelated resources. Deleting an individual document/file or handoff affects only that resource; a deletion is rejected if it would break an indexed parent relationship or another resource's shared storage reference. Markdown and database/index updates use staged filesystem operations and transactional SQLite changes; incomplete rollback or post-commit cleanup is reported as requiring recovery.[m
+[32m+[m
+ ## Runtime requirements[m
+ [m
+ Use 64-bit CPython **3.14.6**, which is the version recorded in the existing `.venv/pyvenv.cfg`. The pinned FastAPI and Uvicorn releases require Python 3.10 or newer; 3.14.6 is the project's configured target. The Python `sqlite3` module must be built with SQLite FTS5 support because database initialization creates an FTS5 virtual table.[m
+[1mdiff --git a/Core/index/database.py b/Core/index/database.py[m
+[1mindex 2feeddf..6985401 100644[m
+[1m--- a/Core/index/database.py[m
+[1m+++ b/Core/index/database.py[m
+[36m@@ -36,6 +36,18 @@[m [mclass ProjectLoggingDisabledError(ValueError):[m
+     """Raised when a project log is appended while project logging is disabled."""[m
+ [m
+ [m
+[32m+[m[32mclass ResourceNotFoundError(LookupError):[m
+[32m+[m[32m    """Raised when a resource ID does not exist for deletion."""[m
+[32m+[m
+[32m+[m
+[32m+[m[32mclass ResourceTypeMismatchError(LookupError):[m
+[32m+[m[32m    """Raised when a resource ID exists but does not match its requested type."""[m
+[32m+[m
+[32m+[m
+[32m+[m[32mclass ResourceRelationshipError(ValueError):[m
+[32m+[m[32m    """Raised when deletion would leave an invalid resource relationship."""[m
+[32m+[m
+[32m+[m
+ def get_connection():[m
+     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)[m
+     connection = sqlite3.connect(DATABASE_PATH)[m
+[36m@@ -645,6 +657,219 @@[m [mdef get_project(project_id):[m
+ [m
+     return result[m
+ [m
+[32m+[m
+[32m+[m[32mdef _entry_descendants(entries, root_id):[m
+[32m+[m[32m    children_by_parent = {}[m
+[32m+[m[32m    for entry in entries:[m
+[32m+[m[32m        children_by_parent.setdefault(entry[4], []).append(entry[0])[m
+[32m+[m
+[32m+[m[32m    descendants = set()[m
+[32m+[m[32m    pending = [root_id][m
+[32m+[m[32m    while pending:[m
+[32m+[m[32m        current_id = pending.pop()[m
+[32m+[m[32m        if current_id in descendants:[m
+[32m+[m[32m            continue[m
+[32m+[m[32m        descendants.add(current_id)[m
+[32m+[m[32m        pending.extend(children_by_parent.get(current_id, ()))[m
+[32m+[m[32m    return descendants[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef _task_deletion_order(task_rows, roots, required_project_id=None):[m
+[32m+[m[32m    tasks_by_id = {row[0]: row for row in task_rows}[m
+[32m+[m[32m    children_by_parent = {}[m
+[32m+[m[32m    for row in task_rows:[m
+[32m+[m[32m        children_by_parent.setdefault(row[2], []).append(row[0])[m
+[32m+[m
+[32m+[m[32m    selected = set()[m
+[32m+[m[32m    active = set()[m
+[32m+[m[32m    ordered = [][m
+[32m+[m
+[32m+[m[32m    def visit(task_id):[m
+[32m+[m[32m        if task_id in active:[m
+[32m+[m[32m            raise ResourceRelationshipError([m
+[32m+[m[32m                "Task hierarchy contains a cycle and cannot be deleted safely"[m
+[32m+[m[32m            )[m
+[32m+[m[32m        if task_id in selected:[m
+[32m+[m[32m            return[m
+[32m+[m[32m        row = tasks_by_id.get(task_id)[m
+[32m+[m[32m        if row is None:[m
+[32m+[m[32m            return[m
+[32m+[m[32m        if required_project_id is not None and row[1] != required_project_id:[m
+[32m+[m[32m            raise ResourceRelationshipError([m
+[32m+[m[32m                "Task hierarchy crosses a project boundary"[m
+[32m+[m[32m            )[m
+[32m+[m
+[32m+[m[32m        active.add(task_id)[m
+[32m+[m[32m        for child_id in children_by_parent.get(task_id, ()):[m
+[32m+[m[32m            visit(child_id)[m
+[32m+[m[32m        active.remove(task_id)[m
+[32m+[m[32m        selected.add(task_id)[m
+[32m+[m[32m        ordered.append(task_id)[m
+[32m+[m
+[32m+[m[32m    for root_id in roots:[m
+[32m+[m[32m        visit(root_id)[m
+[32m+[m[32m    return ordered[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef delete_resource_records(resource_type, resource_id, stage_storage):[m
+[32m+[m[32m    """Delete indexed/database records while staged Markdown can be restored."""[m
+[32m+[m[32m    supported_entry_types = {[m
+[32m+[m[32m        "document",[m
+[32m+[m[32m        "file",[m
+[32m+[m[32m        "handoff",[m
+[32m+[m[32m        "daily_log",[m
+[32m+[m[32m        "project_daily_log",[m
+[32m+[m[32m        "project",[m
+[32m+[m[32m    }[m
+[32m+[m[32m    if resource_type not in supported_entry_types | {"task"}:[m
+[32m+[m[32m        raise ResourceTypeMismatchError(resource_type)[m
+[32m+[m
+[32m+[m[32m    connection = get_connection()[m
+[32m+[m[32m    staged_storage = None[m
+[32m+[m[32m    try:[m
+[32m+[m[32m        connection.execute("BEGIN IMMEDIATE")[m
+[32m+[m
+[32m+[m[32m        all_entries = connection.execute([m
+[32m+[m[32m            "SELECT id, type, name, location, parent_id, metadata FROM entries"[m
+[32m+[m[32m        ).fetchall()[m
+[32m+[m[32m        all_tasks = connection.execute([m
+[32m+[m[32m            "SELECT id, project_id, parent_task_id FROM tasks"[m
+[32m+[m[32m        ).fetchall()[m
+[32m+[m[32m        project_record = None[m
+[32m+[m[32m        root_entry = None[m
+[32m+[m[32m        entry_ids = set()[m
+[32m+[m[32m        task_ids = [][m
+[32m+[m
+[32m+[m[32m        if resource_type == "task":[m
+[32m+[m[32m            task_by_id = {row[0]: row for row in all_tasks}[m
+[32m+[m[32m            task = task_by_id.get(resource_id)[m
+[32m+[m[32m            if task is None:[m
+[32m+[m[32m                raise ResourceNotFoundError(resource_id)[m
+[32m+[m[32m            task_ids = _task_deletion_order([m
+[32m+[m[32m                all_tasks,[m
+[32m+[m[32m                [resource_id],[m
+[32m+[m[32m                required_project_id=task[1],[m
+[32m+[m[32m            )[m
+[32m+[m[32m        else:[m
+[32m+[m[32m            entry_by_id = {row[0]: row for row in all_entries}[m
+[32m+[m[32m            root_entry = entry_by_id.get(resource_id)[m
+[32m+[m[32m            if root_entry is None:[m
+[32m+[m[32m                raise ResourceNotFoundError(resource_id)[m
+[32m+[m[32m            if root_entry[1] != resource_type:[m
+[32m+[m[32m                raise ResourceTypeMismatchError(resource_type)[m
+[32m+[m
+[32m+[m[32m            if resource_type == "project":[m
+[32m+[m[32m                project_record = connection.execute([m
+[32m+[m[32m                    "SELECT id FROM projects WHERE id = ?",[m
+[32m+[m[32m                    (resource_id,),[m
+[32m+[m[32m                ).fetchone()[m
+[32m+[m[32m                if project_record is None:[m
+[32m+[m[32m                    raise ResourceRelationshipError([m
+[32m+[m[32m                        "Project index and project record are inconsistent"[m
+[32m+[m[32m                    )[m
+[32m+[m[32m                entry_ids = _entry_descendants(all_entries, resource_id)[m
+[32m+[m[32m                global_log_ids = {[m
+[32m+[m[32m                    row[0] for row in all_entries if row[1] == "daily_log"[m
+[32m+[m[32m                }[m
+[32m+[m[32m                entry_ids.difference_update(global_log_ids)[m
+[32m+[m[32m                log_prefix = f"project_daily_log_{resource_id}_"[m
+[32m+[m[32m                entry_ids.update([m
+[32m+[m[32m                    row[0][m
+[32m+[m[32m                    for row in all_entries[m
+[32m+[m[32m                    if row[1] == "project_daily_log" and row[0].startswith(log_prefix)[m
+[32m+[m[32m                )[m
+[32m+[m[32m                project_task_ids = [[m
+[32m+[m[32m                    row[0] for row in all_tasks if row[1] == resource_id[m
+[32m+[m[32m                ][m
+[32m+[m[32m                project_task_id_set = set(project_task_ids)[m
+[32m+[m[32m                cross_project_children = [[m
+[32m+[m[32m                    row[0][m
+[32m+[m[32m                    for row in all_tasks[m
+[32m+[m[32m                    if row[2] in project_task_id_set and row[1] != resource_id[m
+[32m+[m[32m                ][m
+[32m+[m[32m                if cross_project_children:[m
+[32m+[m[32m                    raise ResourceRelationshipError([m
+[32m+[m[32m                        "Project tasks are referenced by tasks in another project"[m
+[32m+[m[32m                    )[m
+[32m+[m[32m                task_ids = _task_deletion_order([m
+[32m+[m[32m                    all_tasks,[m
+[32m+[m[32m                    project_task_ids,[m
+[32m+[m[32m                    required_project_id=resource_id,[m
+[32m+[m[32m                )[m
+[32m+[m[32m            else:[m
+[32m+[m[32m                if any(row[4] == resource_id for row in all_entries):[m
+[32m+[m[32m                    raise ResourceRelationshipError([m
+[32m+[m[32m                        "Resource has child entries and cannot be deleted individually"[m
+[32m+[m[32m                    )[m
+[32m+[m[32m                entry_ids = {resource_id}[m
+[32m+[m
+[32m+[m[32m        plan = {[m
+[32m+[m[32m            "resource_type": resource_type,[m
+[32m+[m[32m            "resource_id": resource_id,[m
+[32m+[m[32m            "root_entry": root_entry,[m
+[32m+[m[32m            "project_record": project_record,[m
+[32m+[m[32m            "entries": all_entries,[m
+[32m+[m[32m            "entry_ids": entry_ids,[m
+[32m+[m[32m            "task_ids": task_ids,[m
+[32m+[m[32m        }[m
+[32m+[m[32m        staged_storage = stage_storage(plan)[m
+[32m+[m[32m        entry_ids.update(staged_storage.entry_ids)[m
+[32m+[m[32m        if resource_type == "project" and any([m
+[32m+[m[32m            row[1] == "daily_log" and row[4] in entry_ids for row in all_entries[m
+[32m+[m[32m        ):[m
+[32m+[m[32m            raise ResourceRelationshipError([m
+[32m+[m[32m                "Global daily-log records reference project resources"[m
+[32m+[m[32m            )[m
+[32m+[m
+[32m+[m[32m        for task_id in task_ids:[m
+[32m+[m[32m            connection.execute("DELETE FROM tasks WHERE id = ?", (task_id,))[m
+[32m+[m
+[32m+[m[32m        for entry_id in entry_ids:[m
+[32m+[m[32m            connection.execute([m
+[32m+[m[32m                "DELETE FROM content_search WHERE entry_id = ?",[m
+[32m+[m[32m                (entry_id,),[m
+[32m+[m[32m            )[m
+[32m+[m[32m            connection.execute("DELETE FROM entries WHERE id = ?", (entry_id,))[m
+[32m+[m
+[32m+[m[32m        if resource_type == "project":[m
+[32m+[m[32m            connection.execute("DELETE FROM projects WHERE id = ?", (resource_id,))[m
+[32m+[m
+[32m+[m[32m        connection.commit()[m
+[32m+[m[32m    except BaseException as operation_error:[m
+[32m+[m[32m        rollback_error = None[m
+[32m+[m[32m        try:[m
+[32m+[m[32m            connection.rollback()[m
+[32m+[m[32m        except Exception as exc:[m
+[32m+[m[32m            rollback_error = exc[m
+[32m+[m
+[32m+[m[32m        restore_error = None[m
+[32m+[m[32m        if staged_storage is not None:[m
+[32m+[m[32m            try:[m
+[32m+[m[32m                staged_storage.restore()[m
+[32m+[m[32m            except Exception as exc:[m
+[32m+[m[32m                restore_error = exc[m
+[32m+[m
+[32m+[m[32m        if rollback_error is not None or restore_error is not None:[m
+[32m+[m[32m            cause = rollback_error or restore_error[m
+[32m+[m[32m            raise RecoveryRequiredError([m
+[32m+[m[32m                "Resource deletion failed and database or filesystem rollback was "[m
+[32m+[m[32m                "incomplete; recovery is required"[m
+[32m+[m[32m            ) from cause[m
+[32m+[m[32m        raise[m
+[32m+[m[32m    finally:[m
+[32m+[m[32m        connection.close()[m
+[32m+[m
+[32m+[m[32m    if staged_storage is not None:[m
+[32m+[m[32m        try:[m
+[32m+[m[32m            staged_storage.finalize()[m
+[32m+[m[32m        except Exception as cleanup_error:[m
+[32m+[m[32m            raise RecoveryRequiredError([m
+[32m+[m[32m                "Database deletion committed but staged storage cleanup failed; "[m
+[32m+[m[32m                "recovery is required"[m
+[32m+[m[32m            ) from cleanup_error[m
+[32m+[m
+[32m+[m[32m    return {"resource_type": resource_type, "resource_id": resource_id}[m
+[32m+[m
+ if __name__ == "__main__":[m
+     initialize_database()[m
+ [m
+[1mdiff --git a/Core/main.py b/Core/main.py[m
+[1mindex aa7cad2..9fb934a 100644[m
+[1m--- a/Core/main.py[m
+[1m+++ b/Core/main.py[m
+[36m@@ -1,6 +1,7 @@[m
+ from pathlib import Path[m
+ import tempfile[m
+ import os[m
+[32m+[m[32mimport shutil[m
+ import threading[m
+ from datetime import datetime[m
+ from uuid import uuid4[m
+[36m@@ -41,6 +42,10 @@[m [mfrom index.database import ([m
+     create_task_record,[m
+     get_tasks_for_project,[m
+     update_task_status_record,[m
+[32m+[m[32m    delete_resource_records,[m
+[32m+[m[32m    ResourceNotFoundError,[m
+[32m+[m[32m    ResourceTypeMismatchError,[m
+[32m+[m[32m    ResourceRelationshipError,[m
+ )[m
+ [m
+ [m
+[36m@@ -54,7 +59,7 @@[m [mclass ProjectContextUpdate(BaseModel):[m
+     content: str[m
+ [m
+ [m
+[31m-class DailyLogAppendRequest(BaseModel):[m
+[32m+[m[32mclass LogAppendRequest(BaseModel):[m
+     model_config = ConfigDict(extra="forbid")[m
+ [m
+     entry: str[m
+[36m@@ -151,7 +156,7 @@[m [mclass TaskResponse(BaseModel):[m
+     level: int[m
+ [m
+ [m
+[31m-class DailyLogResponse(BaseModel):[m
+[32m+[m[32mclass LogAppendResponse(BaseModel):[m
+     id: str[m
+     type: Literal["daily_log", "project_daily_log"][m
+     name: str[m
+[36m@@ -160,6 +165,33 @@[m [mclass DailyLogResponse(BaseModel):[m
+     content: str[m
+ [m
+ [m
+[32m+[m[32mclass DeleteResourceRequest(BaseModel):[m
+[32m+[m[32m    model_config = ConfigDict(extra="forbid")[m
+[32m+[m
+[32m+[m[32m    resource_type: Literal[[m
+[32m+[m[32m        "project",[m
+[32m+[m[32m        "task",[m
+[32m+[m[32m        "document",[m
+[32m+[m[32m        "file",[m
+[32m+[m[32m        "handoff",[m
+[32m+[m[32m        "daily_log",[m
+[32m+[m[32m        "project_daily_log",[m
+[32m+[m[32m    ][m
+[32m+[m[32m    resource_id: str = Field(min_length=1)[m
+[32m+[m
+[32m+[m[32m    @field_validator("resource_id")[m
+[32m+[m[32m    @classmethod[m
+[32m+[m[32m    def resource_id_must_not_be_blank(cls, value: str) -> str:[m
+[32m+[m[32m        if not value.strip():[m
+[32m+[m[32m            raise ValueError("Resource ID cannot be empty")[m
+[32m+[m[32m        return value[m
+[32m+[m
+[32m+[m
+[32m+[m[32mclass DeleteResourceResponse(BaseModel):[m
+[32m+[m[32m    resource_type: str[m
+[32m+[m[32m    resource_id: str[m
+[32m+[m
+[32m+[m
+ class HandoffResponse(BaseModel):[m
+     id: str[m
+     type: Literal["handoff"][m
+[36m@@ -192,7 +224,7 @@[m [mdef set_project_logging(project_id: str, enabled: bool):[m
+     return {"project_id": project_id, "logging_enabled": result}[m
+ [m
+ [m
+[31m-def append_daily_log(entry: str, project_id: str | None = None):[m
+[32m+[m[32mdef append_log(entry: str, project_id: str | None = None):[m
+     if not isinstance(entry, str) or not entry.strip():[m
+         raise HTTPException(status_code=400, detail="Log entry cannot be empty")[m
+     if project_id is not None and ([m
+[36m@@ -660,6 +692,244 @@[m [mdef _resolve_document_path(location: str) -> Path:[m
+     return resolved_path[m
+ [m
+ [m
+[32m+[m[32mdef _resolve_deletion_path(location: str) -> Path:[m
+[32m+[m[32m    """Resolve an indexed path for deletion without following parent symlinks."""[m
+[32m+[m[32m    _resolve_document_path(location)[m
+[32m+[m[32m    candidate = _lexical_resource_path(location)[m
+[32m+[m[32m    root = Path(os.path.abspath(CORE_STORAGE_ROOT))[m
+[32m+[m[32m    relative_path = candidate.relative_to(root)[m
+[32m+[m[32m    current = root[m
+[32m+[m[32m    for component in relative_path.parts[:-1]:[m
+[32m+[m[32m        current = current / component[m
+[32m+[m[32m        is_junction = getattr(current, "is_junction", None)[m
+[32m+[m[32m        if current.is_symlink() or (is_junction is not None and is_junction()):[m
+[32m+[m[32m            raise HTTPException([m
+[32m+[m[32m                status_code=403,[m
+[32m+[m[32m                detail="Access to this resource path is forbidden",[m
+[32m+[m[32m            )[m
+[32m+[m[32m    return candidate[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef _lexical_resource_path(location: str) -> Path:[m
+[32m+[m[32m    """Return the normalized stored path without following its final symlink."""[m
+[32m+[m[32m    stored_path = Path(location)[m
+[32m+[m[32m    root = Path(os.path.abspath(CORE_STORAGE_ROOT))[m
+[32m+[m[32m    candidate = stored_path if stored_path.is_absolute() else root / stored_path[m
+[32m+[m[32m    candidate = Path(os.path.abspath(candidate))[m
+[32m+[m
+[32m+[m[32m    try:[m
+[32m+[m[32m        relative_path = candidate.relative_to(root)[m
+[32m+[m[32m    except ValueError:[m
+[32m+[m[32m        raise HTTPException([m
+[32m+[m[32m            status_code=403,[m
+[32m+[m[32m            detail="Access to this resource path is forbidden",[m
+[32m+[m[32m        ) from None[m
+[32m+[m
+[32m+[m[32m    return candidate[m
+[32m+[m
+[32m+[m
+[32m+[m[32mclass _StagedResourceFiles:[m
+[32m+[m[32m    def __init__(self):[m
+[32m+[m[32m        self.entry_ids = set()[m
+[32m+[m[32m        self._moves = [][m
+[32m+[m
+[32m+[m[32m    @staticmethod[m
+[32m+[m[32m    def _exists(path: Path) -> bool:[m
+[32m+[m[32m        return path.exists() or path.is_symlink()[m
+[32m+[m
+[32m+[m[32m    def stage(self, path: Path, *, directory: bool = False) -> None:[m
+[32m+[m[32m        if not self._exists(path):[m
+[32m+[m[32m            return[m
+[32m+[m[32m        if directory and not path.is_dir():[m
+[32m+[m[32m            raise HTTPException([m
+[32m+[m[32m                status_code=409,[m
+[32m+[m[32m                detail="Project storage directory is not a directory",[m
+[32m+[m[32m            )[m
+[32m+[m[32m        if not directory and path.is_dir():[m
+[32m+[m[32m            raise HTTPException([m
+[32m+[m[32m                status_code=409,[m
+[32m+[m[32m                detail="Indexed resource path is a directory",[m
+[32m+[m[32m            )[m
+[32m+[m
+[32m+[m[32m        staged_path = path.with_name([m
+[32m+[m[32m            f".{path.name}.jarvis-delete-{uuid4().hex}"[m
+[32m+[m[32m        )[m
+[32m+[m[32m        os.replace(path, staged_path)[m
+[32m+[m[32m        self._moves.append((path, staged_path, directory))[m
+[32m+[m
+[32m+[m[32m    def restore(self) -> None:[m
+[32m+[m[32m        for original_path, staged_path, _directory in reversed(self._moves):[m
+[32m+[m[32m            if not self._exists(staged_path):[m
+[32m+[m[32m                continue[m
+[32m+[m[32m            if self._exists(original_path):[m
+[32m+[m[32m                raise FileExistsError([m
+[32m+[m[32m                    f"Cannot restore staged resource over {original_path}"[m
+[32m+[m[32m                )[m
+[32m+[m[32m            os.replace(staged_path, original_path)[m
+[32m+[m
+[32m+[m[32m    def finalize(self) -> None:[m
+[32m+[m[32m        for _original_path, staged_path, directory in self._moves:[m
+[32m+[m[32m            if directory:[m
+[32m+[m[32m                shutil.rmtree(staged_path)[m
+[32m+[m[32m            else:[m
+[32m+[m[32m                staged_path.unlink(missing_ok=True)[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef _stage_resource_storage(plan):[m
+[32m+[m[32m    staged = _StagedResourceFiles()[m
+[32m+[m[32m    rows_by_id = {row[0]: row for row in plan["entries"]}[m
+[32m+[m[32m    selected_ids = set(plan["entry_ids"])[m
+[32m+[m
+[32m+[m[32m    try:[m
+[32m+[m[32m        if plan["resource_type"] == "project":[m
+[32m+[m[32m            root_entry = plan["root_entry"][m
+[32m+[m[32m            context_path = _resolve_deletion_path(root_entry[3])[m
+[32m+[m[32m            if context_path.name != "context.md":[m
+[32m+[m[32m                raise HTTPException([m
+[32m+[m[32m                    status_code=409,[m
+[32m+[m[32m                    detail="Project context path is inconsistent",[m
+[32m+[m[32m                )[m
+[32m+[m[32m            project_directory = context_path.parent[m
+[32m+[m[32m            projects_root = Path([m
+[32m+[m[32m                os.path.abspath(CORE_STORAGE_ROOT / "storage" / "projects")[m
+[32m+[m[32m            )[m
+[32m+[m[32m            try:[m
+[32m+[m[32m                relative_directory = project_directory.relative_to(projects_root)[m
+[32m+[m[32m            except ValueError:[m
+[32m+[m[32m                raise HTTPException([m
+[32m+[m[32m                    status_code=403,[m
+[32m+[m[32m                    detail="Project storage path is forbidden",[m
+[32m+[m[32m                ) from None[m
+[32m+[m[32m            if not relative_directory.parts:[m
+[32m+[m[32m                raise HTTPException([m
+[32m+[m[32m                    status_code=403,[m
+[32m+[m[32m                    detail="Project storage path is forbidden",[m
+[32m+[m[32m                )[m
+[32m+[m
+[32m+[m[32m            normalized_context = root_entry[3].replace("\\", "/")[m
+[32m+[m[32m            if Path(root_entry[3]).is_absolute():[m
+[32m+[m[32m                project_prefix = None[m
+[32m+[m[32m            else:[m
+[32m+[m[32m                project_prefix = normalized_context.rsplit("/", 1)[0].rstrip("/") + "/"[m
+[32
