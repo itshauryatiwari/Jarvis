@@ -1,0 +1,329 @@
+# **Objective: Adapt the Existing Jarvis Core V0 to the New Command Architecture**
+
+## **1. Background and problem**
+
+The current Jarvis Core implementation contains several commands that were developed around an earlier understanding of the project's vision.
+
+The vision has since evolved. Some existing commands are too specific, some overlap, and some functionality needs to be generalized.
+
+We do NOT want to rebuild Jarvis Core.
+
+The primary objective is to transform the existing implementation into the new command architecture while reusing as much existing code, infrastructure, logic, and functionality as possible.
+
+**Minimum redevelopment is a major engineering requirement.**
+
+Inspect the actual repository and understand its existing architecture before deciding how to implement anything.
+
+## **2. Final command architecture**
+
+There must be seven Core commands and two separate task commands.
+
+### **A. Core commands**
+
+**1.&#x20;**`create`
+
+Creates new storage resources.
+
+Only two resource types are supported:
+
+- Folders
+- Markdown files (`.md`)
+
+Requirements:
+
+- Create resources inside the designated storage system.
+- Support specifying the parent folder/location.
+- Generate stable unique IDs.
+- Register new resources in the database and search index.
+- Markdown files may receive initial content.
+
+Do not support creating projects, tasks, PDFs, images, or other file types through this command.
+
+**2.&#x20;**`read`
+
+Reads existing resources using their stable IDs.
+
+Requirements:
+
+- Markdown file: return its complete contents.
+- Folder: return its complete recursive structure, including all nested folders and files.
+- Project: support reading its context if compatible with the existing project representation.
+
+Folder reading should return the hierarchy and resource IDs, not automatically load every Markdown file's contents.
+
+The AI can use `search_core` and the returned resource IDs to retrieve individual files when needed.
+
+**3.&#x20;**`edit`
+
+Modifies the contents of existing Markdown files.
+
+It must support two modes:
+
+*Replace mode*
+
+\- Replace the existing document contents with supplied new content.
+
+*Append mode*
+
+- Add supplied new content below the existing content.
+- Do not rewrite or replace the existing content.
+- Automatically ensure there is a newline separating the existing content and appended content when necessary.
+- Preserve the existing content exactly.
+
+Requirements:
+
+- Identify the file using its stable ID.
+- Update the search index after successful modifications.
+- Preserve the file's ID and location.
+- Do not use this command to rename or move resources.
+
+Important: The previous `append_log` functionality is being eliminated as a separate command, but its append capability must be retained within `edit`.
+
+**4.&#x20;**`rename`
+
+Changes the name of an existing resource.
+
+Requirements:
+
+- Identify the resource using its stable ID.
+- Support renaming folders and Markdown files.
+- Preserve IDs and contents.
+- Update the filesystem, database and search index consistently.
+- Prevent invalid names and naming conflicts.
+
+**5.&#x20;**`move`
+
+Changes the location of an existing resource.
+
+Requirements:
+
+- Identify the resource using its stable ID.
+- Specify the destination using its parent/location ID.
+- Support moving folders and Markdown files.
+- Preserve IDs and contents.
+- Update database locations and search indexing as necessary.
+- Prevent moving a folder into itself or one of its descendants.
+- Prevent invalid or conflicting moves.
+
+**6.&#x20;**`delete`
+
+Deletes an existing resource.
+
+Requirements:
+
+- Accept one root resource ID per operation.
+- Delete the identified resource.
+- If the resource is a folder, delete its entire descendant structure recursively.
+- Deleting one resource must not affect unrelated resources.
+- Keep filesystem, database and search index consistent.
+- Preserve appropriate safeguards against unsafe deletion.
+
+Reuse the existing `delete_resource` implementation wherever possible. Do not discard its existing safety mechanisms without a compelling technical reason.
+
+**7.&#x20;**`search_core`
+
+Searches the Core index for relevant resources and information.
+
+**Keep the existing implementation unchanged.**
+
+Do not unnecessarily modify its search logic, behaviour, interface or dependencies.
+
+Only make a change if another required architectural modification makes it strictly necessary. If so, explain why.
+
+### **B. Separate task commands**
+
+These two commands must remain unchanged:
+
+- `create_task`
+- `update_task_status`
+
+They are outside the scope of this redevelopment.
+
+Do not redesign, rename, remove or unnecessarily modify their existing implementations.
+
+## **3. Existing commands and their intended transformation**
+
+The current implementation includes functionality such as:
+
+- `search_core`
+- `read_document`
+- `read_project` (or its existing generic reading equivalent)
+- `update_project_context`
+- `create_project`
+- `delete_resource`
+- `append_log`
+- `save_handoff`
+- `create_task`
+- `update_task_status`
+
+Use the following transformation:
+
+| Existing command         | Required outcome                                                     |
+| ------------------------ | -------------------------------------------------------------------- |
+| `search_core`            | Keep unchanged                                                       |
+| `read_document`          | Generalize into `read`                                               |
+| `read_project`           | Merge into `read`                                                    |
+| `update_project_context` | Generalize into `edit`                                               |
+| `create_project`         | Generalize into `create`                                             |
+| `delete_resource`        | Adapt into `delete`                                                  |
+| `append_log`             | Remove separate command; preserve append functionality inside `edit` |
+| `save_handoff`           | Remove                                                               |
+| `create_task`            | Keep unchanged                                                       |
+| `update_task_status`     | Keep unchanged                                                       |
+
+The names above describe the intended transformation. Verify the actual source code before assuming that every documented command exists as a separate implementation or route.
+
+## **4. Engineering strategy: minimum redevelopment**
+
+This is the most important requirement.
+
+Before writing code, inspect the existing implementation and identify:
+
+- Existing functions and their responsibilities.
+- Existing API routes and request/response schemas.
+- Database tables and relationships.
+- Stable ID generation and resource resolution.
+- Filesystem operations and storage boundaries.
+- Search indexing and synchronization mechanisms.
+- Existing validation, error handling and transaction mechanisms.
+- Existing tests and dependencies between commands.
+
+Then determine how to reuse the existing implementation.
+
+Prefer:
+
+- Generalizing existing functions instead of replacing them.
+- Reusing database helpers and storage utilities.
+- Reusing existing resource resolution and validation.
+- Reusing existing indexing mechanisms.
+- Reusing existing transactional and rollback mechanisms.
+- Adding thin interfaces around existing functionality where appropriate.
+
+Avoid:
+
+- Rewriting working infrastructure.
+- Creating duplicate implementations of existing functionality.
+- Introducing unnecessary dependencies.
+- Changing unrelated architecture.
+- Refactoring unrelated code simply for cleanliness.
+
+For `rename` and `move`, investigate whether existing filesystem, database and transaction helpers can support these operations before implementing new infrastructure.
+
+## **5. Storage and safety requirements**
+
+The designated Core storage location is:
+
+`CoreStorage/`
+
+It must remain a sibling of `Core/` inside the Jarvis project root, not inside `Core/`.
+
+Do not change this architecture.
+
+Requirements:
+
+- Never allow operations to escape the designated storage boundary.
+- Use stable resource IDs for resource identification.
+- Do not expose arbitrary filesystem paths as unrestricted command inputs.
+- Maintain database and filesystem consistency.
+- Handle failed operations safely.
+- Prevent accidental deletion or modification of unrelated resources.
+- Preserve existing data and historical information.
+
+**Do not modify, delete, migrate, reset or overwrite actual CoreStorage data during this implementation.**
+
+Work on the code and its test environment. If testing requires storage operations, use isolated temporary test data.
+
+## **6. API and interface consistency**
+
+The final implementation must expose the intended command architecture clearly.
+
+Check:
+
+- Function names.
+- API route names.
+- Request schemas.
+- Response schemas.
+- Validation and error handling.
+- Documentation and command descriptions.
+
+Remove obsolete public command interfaces where appropriate.
+
+Ensure that obsolete commands do not remain exposed as duplicate ways of performing the same operations.
+
+However, do not unnecessarily delete internal helper functions if they remain useful to the new implementation.
+
+## **7. Testing requirements**
+
+After implementation, verify:
+
+- Creating folders.
+- Creating Markdown files.
+- Reading Markdown contents.
+- Reading complete recursive folder structures.
+- Replacing Markdown contents.
+- Appending Markdown contents with correct newline handling.
+- Renaming folders and files.
+- Moving folders and files.
+- Preventing invalid moves and naming conflicts.
+- Deleting individual resources.
+- Recursively deleting folders and descendants.
+- Preserving unrelated resources.
+- Updating the search index after relevant operations.
+- Maintaining filesystem/database consistency.
+- Existing task commands continuing to work unchanged.
+- Existing `search_core` functionality remaining unchanged.
+
+Use isolated test data. Do not run destructive tests against real CoreStorage.
+
+## **8. Execution approach**
+
+Follow this sequence:
+
+**Phase 1 — Repository audit**
+
+Inspect the actual repository and understand the current implementation. Do not rely exclusively on previous documentation or assumptions.
+
+**Phase 2 — Adaptation plan**
+
+Produce a concise mapping of existing functions to the new commands.
+
+Identify:
+
+- What can remain unchanged.
+- What can be generalized.
+- What needs modification.
+- What needs removal.
+- What needs new implementation.
+
+Also identify potential regressions and dependencies.
+
+**Phase 3 — Implementation**
+
+Once the audit is complete, proceed with the safest minimal-change implementation. Do not wait for additional instructions for ordinary technical decisions.
+
+**Phase 4 — Testing**
+
+Run the relevant existing and new tests. Add tests where necessary.
+
+**Phase 5 — Final report**
+
+Report:
+
+1. Final command architecture.
+2. Existing code successfully reused.
+3. Functions generalized or modified.
+4. Obsolete interfaces removed.
+5. New functionality implemented.
+6. Files changed.
+7. Tests executed and their results.
+8. Any unresolved problems or limitations.
+
+## **Final instruction**
+
+You have technical autonomy over the implementation approach.
+
+Choose the safest, simplest and least invasive way to achieve the specified architecture.
+
+Do not interpret this as permission to redesign the entire project.
+
+**The goal is to adapt the existing Jarvis Core V0 into the new command architecture with the least possible redevelopment while preserving working functionality, data integrity and architectural consistency.**

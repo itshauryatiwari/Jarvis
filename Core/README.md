@@ -4,55 +4,54 @@ Jarvis Core V0 is a local FastAPI application backed by SQLite/FTS5 and Markdown
 
 ## Persistent storage layout
 
-Application code stays in `Core/`. Persistent data is stored in the sibling `CoreStorage/` directory at the Jarvis repository root, resolved relative to `Core/storage_config.py` (not to a hardcoded machine path):
+Application code stays in `Core/`. Persistent data remains in the sibling `CoreStorage/` directory at the Jarvis repository root, resolved relative to `Core/storage_config.py`:
 
 ```text
 Jarvis/
 ├── Core/                         # application and database implementation
 └── CoreStorage/
     ├── index/core.db             # SQLite database
-    ├── storage/                  # Markdown and project files
+    ├── storage/                  # Markdown resources and projects
     └── backups/                  # backup/archive area
 ```
 
-The storage path constants are centralized in `storage_config.py`. FastAPI startup initializes the standard storage directories, and the database connection creates its `index/` parent when needed. The repository `.gitignore` excludes all of `CoreStorage/`; do not add persistent user data there to Git. Tests override both the database path and storage root to use temporary directories.
+The storage path constants are centralized in `storage_config.py`. FastAPI startup initializes the standard directories, and the database connection creates its `index/` parent when needed. Tests override the database path and storage root to use temporary directories; never run tests against persistent `CoreStorage/`.
 
-## Semantic API commands
+## Semantic command surface
 
-The V0 semantic command set contains ten commands:
+The Core exposes seven resource/search commands and retains the two existing task commands:
 
-| Command | HTTP route |
-| --- | --- |
-| `search_core` | `GET /search/{query}` |
-| `read_project` | `GET /projects/{project_id}/context` |
-| `update_project_context` | `PUT /projects/{project_id}/context` |
-| `create_project` | `POST /projects` |
-| `create_task` | `POST /projects/{project_id}/tasks` |
-| `update_task_status` | `PUT /tasks/{task_id}/status` |
-| `append_log` | `POST /logs` |
-| `save_handoff` | `POST /handoffs` |
-| `read_document` | `GET /read/{document_id}` |
-| `delete_resource` | `DELETE /resources` |
+| Command | HTTP route | Purpose |
+| --- | --- | --- |
+| `create` | `POST /resources` | Create a folder or `.md` Markdown resource. Request fields: `resource_type`, `name`, optional `parent_id`, and optional initial `content` for Markdown files. |
+| `read` | `GET /resources/{resource_id}` | Read a Markdown resource by stable ID, read a project's context when its indexed type is `project`, or return a recursive folder hierarchy with IDs but without loading file contents. |
+| `edit` | `PUT /resources/{resource_id}` | Replace or append Markdown content using `content` and optional `mode` (`replace` by default, or `append`). Append preserves existing bytes and inserts a separating newline only when needed. |
+| `rename` | `PATCH /resources/{resource_id}/name` | Rename a folder or Markdown file using its stable ID and a new `name`. |
+| `move` | `PATCH /resources/{resource_id}/location` | Move a folder or Markdown file using its stable ID and destination `parent_id` (or `null` for the root location). |
+| `delete` | `DELETE /resources/{resource_id}` | Delete a resource by stable ID. Folder descendants are deleted recursively; task deletion retains the existing descendant behavior. |
+| `search_core` | `GET /search/{query}` | Search the existing SQLite FTS5 index. Its search behavior and response are unchanged. |
+| `create_task` | `POST /projects/{project_id}/tasks` | Existing task creation command, unchanged. |
+| `update_task_status` | `PUT /tasks/{task_id}/status` | Existing task status command, unchanged. |
 
-`append_log` accepts `entry` and an optional `project_id`. Without a project ID it appends to the global local-timezone daily log. With a project ID it appends to that project's daily log only when project logging is enabled; this setting does not affect project context or documents.
+Create supports only `folder` and `document` (`.md`) resources; it does not create projects, tasks, or non-Markdown files. Resource names are path-safe, sibling conflicts are rejected, and callers provide IDs rather than filesystem paths. Resource IDs remain stable across edit, rename, and move. Folder moves into themselves or descendants are rejected. Filesystem, SQLite entry records, and FTS5 content are updated together with rollback/recovery handling; incomplete rollback is returned as an explicit `Recovery required:` error.
 
-`delete_resource` accepts only `resource_type` and the resource's stable `resource_id`; it does not accept a filesystem path or SQL. Supported resource types are `project`, `task`, `document`, `handoff`, `daily_log`, and `project_daily_log`. File-backed documents are indexed as `document`; `file` is not a separate resource type. Deleting a task includes its task descendants. Deleting a project removes its indexed child resources, associated tasks, and project logs while preserving global daily logs and unrelated resources. Deleting an individual document or handoff affects only that resource; a deletion is rejected if it would break an indexed parent relationship or another resource's shared storage reference. Markdown and database/index updates use staged filesystem operations and transactional SQLite changes; incomplete rollback or post-commit cleanup is reported as requiring recovery.
+The retained task commands operate on existing project records. Because `create` intentionally supports only folders and Markdown documents, the current public command surface does not create new projects; task workflows remain available for projects already present.
+
+The former dedicated log, handoff, project-context, document-read, and resource-type deletion routes are no longer registered as HTTP interfaces. Their useful internal storage, indexing, project/task, and rollback helpers remain available where needed by Core internals and existing data.
 
 ## Runtime requirements
 
-Use 64-bit CPython **3.14.6**, which is the version recorded in the existing `.venv/pyvenv.cfg`. The pinned FastAPI and Uvicorn releases require Python 3.10 or newer; 3.14.6 is the project's configured target. The Python `sqlite3` module must be built with SQLite FTS5 support because database initialization creates an FTS5 virtual table.
-
-The only direct third-party runtime dependencies are FastAPI and Uvicorn, listed in [`requirements.txt`](requirements.txt). The application and tests otherwise use Python's standard library; the tests use `unittest`, so no separate test framework is required.
+Use 64-bit CPython **3.14.6**, the version recorded in the existing `.venv/pyvenv.cfg`. The Python `sqlite3` module must include FTS5. Direct third-party runtime dependencies are FastAPI and Uvicorn, listed in `requirements.txt`; tests use the standard-library `unittest` runner.
 
 ## Set up on Windows PowerShell
 
-Open PowerShell and change to the Core project directory:
+From the repository root, change to `Core`:
 
 ```powershell
-Set-Location 'C:\Users\dell\Documents\Jarvis\Core'
+Set-Location .\Core
 ```
 
-Install CPython 3.14.6 (64-bit) with the Windows Python launcher available as `py`. Then create the virtual environment and install the project dependencies:
+If setting up a new environment, install CPython 3.14.6 (64-bit) with the Windows Python launcher available as `py`, then create the environment and install dependencies:
 
 ```powershell
 py -3.14 -m venv .venv
@@ -60,24 +59,18 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-These commands invoke the virtual environment's interpreter directly; activating it is not required.
-
-## Run the complete test suite
-
-From the Core project directory, run this single command:
+## Run tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-The suite uses Python's built-in `unittest` discovery. Database-backed tests point `index.database.DATABASE_PATH` to temporary databases. Tests that exercise storage or project creation use temporary storage roots and temporary Markdown files. They do not use the persistent `CoreStorage/` directory.
+All database and storage operations in tests use temporary directories, not persistent `CoreStorage/`.
 
 ## Start the local API
-
-From the Core project directory, run:
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn main:app --app-dir . --reload
 ```
 
-The FastAPI lifespan initializes the configured database when the application starts. Starting the app creates `CoreStorage/index/core.db` if it does not already exist. The test suite uses temporary databases and storage; do not point tests at the persistent storage directory.
+The FastAPI lifespan initializes the configured storage directories and database. Persistent data remains in sibling `CoreStorage/`, outside `Core/`.

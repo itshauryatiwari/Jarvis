@@ -44,6 +44,24 @@ class SearchQueryTests(unittest.TestCase):
         self.assertEqual(response["query"], "alpha")
         self.assertEqual([entry["id"] for entry in response["results"]], ["test_doc_001"])
 
+    def test_bare_hyphenated_markdown_term_is_searchable(self):
+        database.add_entry(
+            entry_id="hyphenated_doc",
+            entry_type="document",
+            name="Hyphenated note",
+            location="storage/hyphenated.md",
+        )
+        database.index_document(
+            entry_id="hyphenated_doc",
+            name="Hyphenated note",
+            content="append-only marker",
+        )
+
+        response = main.search("append-only")
+
+        self.assertEqual(response["query"], "append-only")
+        self.assertEqual([entry["id"] for entry in response["results"]], ["hyphenated_doc"])
+
     def test_malformed_fts_query_becomes_http_400(self):
         with self.assertRaises(HTTPException) as raised:
             main.search('"')

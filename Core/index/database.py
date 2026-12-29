@@ -1,4 +1,5 @@
 import sqlite3
+import re
 from pathlib import Path
 
 from storage_config import DATABASE_PATH, MARKDOWN_DIRECTORY
@@ -247,7 +248,8 @@ def update_indexed_document_with_markdown(
             raise ValueError("Document is not registered in the Core Index")
 
         previous_content = write_markdown()
-        _replace_indexed_content(connection, entry_id, name, content)
+        indexed_content = content(previous_content) if callable(content) else content
+        _replace_indexed_content(connection, entry_id, name, indexed_content)
         connection.commit()
         return previous_content
 
@@ -377,6 +379,13 @@ def create_handoff_record(handoff_id, name, location, content):
 
 def _execute_search(query):
     connection = get_connection()
+    fts_query = query
+    bare_hyphenated_term = query.strip()
+    if re.fullmatch(r"[\w]+(?:-[\w]+)+", bare_hyphenated_term):
+        # A bare hyphen is punctuation in indexed Markdown, but unquoted FTS5
+        # treats it as query syntax (and can misread the suffix as a column).
+        # Quoting only this simple form preserves the existing advanced FTS API.
+        fts_query = f'"{bare_hyphenated_term}"'
 
     try:
         return connection.execute(
@@ -393,7 +402,7 @@ def _execute_search(query):
                 ON content_search.entry_id = entries.id
             WHERE content_search MATCH ?
             """,
-            (query,)
+            (fts_query,)
         ).fetchall()
     except sqlite3.OperationalError as exc:
         error_message = str(exc).lower()
@@ -658,6 +667,18 @@ def get_project(project_id):
     return result
 
 
+def get_children(parent_id):
+    connection = get_connection()
+    try:
+        return connection.execute(
+            "SELECT id, type, name, location, parent_id, metadata "
+            "FROM entries WHERE parent_id = ? ORDER BY name, id",
+            (parent_id,),
+        ).fetchall()
+    finally:
+        connection.close()
+
+
 def _entry_descendants(entries, root_id):
     children_by_parent = {}
     for entry in entries:
@@ -715,6 +736,7 @@ def delete_resource_records(resource_type, resource_id, stage_storage):
     """Delete indexed/database records while staged Markdown can be restored."""
     supported_entry_types = {
         "document",
+        "folder",
         "handoff",
         "daily_log",
         "project_daily_log",
@@ -795,6 +817,15 @@ def delete_resource_records(resource_type, resource_id, stage_storage):
                     project_task_ids,
                     required_project_id=resource_id,
                 )
+            elif resource_type == "folder":
+                entry_ids = _entry_descendants(all_entries, resource_id)
+                if any(
+                    row[0] in entry_ids and row[1] not in {"folder", "document"}
+                    for row in all_entries
+                ):
+                    raise ResourceRelationshipError(
+                        "Folder contains a resource that cannot be deleted recursively"
+                    )
             else:
                 if any(row[4] == resource_id for row in all_entries):
                     raise ResourceRelationshipError(
@@ -868,6 +899,111 @@ def delete_resource_records(resource_type, resource_id, stage_storage):
             ) from cleanup_error
 
     return {"resource_type": resource_type, "resource_id": resource_id}
+
+
+def create_resource_record(entry_id, entry_type, name, location, parent_id, content):
+    """Register a generic folder or Markdown resource and its searchable content."""
+    if entry_type not in ("folder", "document"):
+        raise ValueError("Unsupported generic resource type")
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        if parent_id is not None:
+            parent = connection.execute(
+                "SELECT type FROM entries WHERE id = ?", (parent_id,)
+            ).fetchone()
+            if parent is None or parent[0] != "folder":
+                raise ResourceNotFoundError(parent_id)
+        duplicate = connection.execute(
+            "SELECT 1 FROM entries WHERE parent_id IS ? AND name = ?",
+            (parent_id, name),
+        ).fetchone()
+        if duplicate:
+            raise ResourceRelationshipError("A resource with this name already exists")
+        connection.execute(
+            "INSERT INTO entries (id, type, name, location, parent_id, metadata) "
+            "VALUES (?, ?, ?, ?, ?, NULL)",
+            (entry_id, entry_type, name, location, parent_id),
+        )
+        connection.execute(
+            "INSERT INTO content_search (entry_id, name, content) VALUES (?, ?, ?)",
+            (entry_id, name, content or ""),
+        )
+        connection.commit()
+    except BaseException as operation_error:
+        _rollback_or_raise(connection, operation_error)
+        raise
+    finally:
+        connection.close()
+
+
+def rename_or_move_resource_record(
+    resource_id, new_name, new_location, new_parent_id, move_filesystem
+):
+    """Update resource identity metadata atomically with a filesystem relocation."""
+    connection = get_connection()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute(
+            "SELECT id, type, name, location, parent_id FROM entries"
+        ).fetchall()
+        by_id = {row[0]: row for row in rows}
+        root = by_id.get(resource_id)
+        if root is None or root[1] not in ("folder", "document"):
+            raise ResourceNotFoundError(resource_id)
+        if new_parent_id is not None:
+            parent = by_id.get(new_parent_id)
+            if parent is None or parent[1] != "folder":
+                raise ResourceNotFoundError(new_parent_id)
+        children_by_parent = {}
+        for row in rows:
+            children_by_parent.setdefault(row[4], []).append(row[0])
+        descendants = set()
+        pending = [resource_id]
+        while pending:
+            current = pending.pop()
+            if current in descendants:
+                continue
+            descendants.add(current)
+            pending.extend(children_by_parent.get(current, ()))
+        if new_parent_id in descendants:
+            raise ResourceRelationshipError("A folder cannot be moved into itself or a descendant")
+        if connection.execute(
+            "SELECT 1 FROM entries WHERE parent_id IS ? AND name = ? AND id != ?",
+            (new_parent_id, new_name, resource_id),
+        ).fetchone():
+            raise ResourceRelationshipError("A resource with this name already exists")
+
+        old_location = root[3].replace("\\", "/").rstrip("/")
+        new_location = new_location.replace("\\", "/").rstrip("/")
+        for entry_id in descendants - {resource_id}:
+            child_location = by_id[entry_id][3].replace("\\", "/")
+            if not child_location.startswith(old_location + "/"):
+                raise ResourceRelationshipError(
+                    "An indexed folder descendant points outside its parent storage"
+                )
+        move_filesystem()
+        for entry_id in descendants:
+            row = by_id[entry_id]
+            old_child = row[3].replace("\\", "/")
+            suffix = old_child[len(old_location):]
+            updated_location = new_location + suffix
+            updated_name = new_name if entry_id == resource_id else row[2]
+            updated_parent = new_parent_id if entry_id == resource_id else row[4]
+            connection.execute(
+                "UPDATE entries SET name = ?, location = ?, parent_id = ? WHERE id = ?",
+                (updated_name, updated_location, updated_parent, entry_id),
+            )
+            connection.execute(
+                "UPDATE content_search SET name = ? WHERE entry_id = ?",
+                (updated_name, entry_id),
+            )
+        connection.commit()
+    except BaseException as operation_error:
+        _rollback_or_raise(connection, operation_error)
+        raise
+    finally:
+        connection.close()
 
 if __name__ == "__main__":
     initialize_database()

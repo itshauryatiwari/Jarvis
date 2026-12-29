@@ -25,6 +25,8 @@ from index.database import (
     InvalidSearchQuery,
     RecoveryRequiredError,
     get_entry,
+    get_children,
+    get_connection,
     search_index,
     find_entry_by_name,
     create_project_bundle,
@@ -43,6 +45,8 @@ from index.database import (
     get_tasks_for_project,
     update_task_status_record,
     delete_resource_records,
+    create_resource_record,
+    rename_or_move_resource_record,
     ResourceNotFoundError,
     ResourceTypeMismatchError,
     ResourceRelationshipError,
@@ -196,6 +200,62 @@ class HandoffResponse(BaseModel):
     type: Literal["handoff"]
     name: str
     location: str
+
+
+class CreateResourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_type: Literal["folder", "document"]
+    name: str
+    parent_id: str | None = None
+    content: str = ""
+
+
+class EditResourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    mode: Literal["replace", "append"] = "replace"
+
+
+class RenameResourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+
+
+class MoveResourceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parent_id: str | None = None
+
+
+class ResourceResponse(BaseModel):
+    id: str
+    type: str
+    name: str
+    location: str
+
+
+class MarkdownReadResponse(ResourceResponse):
+    content: str
+
+
+class FolderReadResponse(ResourceResponse):
+    children: list[ResourceResponse]
+
+
+class DeleteCommandRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resource_id: str = Field(min_length=1)
+
+    @field_validator("resource_id")
+    @classmethod
+    def resource_id_must_not_be_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Resource ID cannot be empty")
+        return value
 
 
 app = FastAPI(title="Jarvis Core", lifespan=lifespan)
@@ -409,6 +469,7 @@ def _atomic_write_text(file_path: Path, content: str) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            newline="",
             dir=file_path.parent,
             prefix=f".{file_path.name}.",
             suffix=".tmp",
@@ -548,7 +609,7 @@ def read_document(document_id: str):
                 status_code=404,
                 detail="Document exists in Index but could not be found in storage"
             )
-        content = file_path.read_text(encoding="utf-8")
+        content = file_path.read_text(encoding="utf-8", newline="")
     except PermissionError:
         raise HTTPException(
             status_code=403,
@@ -727,6 +788,248 @@ def _lexical_resource_path(location: str) -> Path:
     return candidate
 
 
+def _validate_resource_name(name: str, resource_type: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise HTTPException(status_code=400, detail="Resource name cannot be empty")
+    if (
+        name != name.strip()
+        or name in {".", ".."}
+        or name.endswith((".", " "))
+        or any(character in '<>:"/\\|?*' or not character.isprintable() for character in name)
+    ):
+        raise HTTPException(status_code=400, detail="Resource name is invalid")
+    reserved_names = {
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+        "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    }
+    if name.split(".", 1)[0].upper() in reserved_names:
+        raise HTTPException(status_code=400, detail="Resource name is reserved by Windows")
+    if resource_type == "document" and Path(name).suffix.lower() != ".md":
+        raise HTTPException(status_code=400, detail="Markdown file names must end in .md")
+    if resource_type == "folder" and Path(name).suffix.lower() == ".md":
+        raise HTTPException(status_code=400, detail="Folder names cannot end in .md")
+    return name
+
+
+def _resource_root_location(resource_type: str) -> Path:
+    directory = "folders" if resource_type == "folder" else "markdown"
+    return CORE_STORAGE_ROOT / "storage" / directory
+
+
+def _resource_location(name: str, resource_type: str, parent_id: str | None) -> str:
+    if parent_id is None:
+        candidate = _resource_root_location(resource_type) / name
+    else:
+        parent = get_entry(parent_id)
+        if parent is None or parent[1] != "folder":
+            raise HTTPException(status_code=404, detail="Parent folder not found")
+        parent_path = _resolve_document_path(parent[3])
+        if not parent_path.is_dir():
+            raise HTTPException(status_code=404, detail="Parent folder not found in storage")
+        candidate = parent_path / name
+    try:
+        relative = candidate.relative_to(CORE_STORAGE_ROOT)
+        _resolve_document_path(str(relative).replace("\\", "/"))
+    except (ValueError, OSError, RuntimeError):
+        raise HTTPException(status_code=403, detail="Resource path is forbidden") from None
+    return str(relative).replace("\\", "/")
+
+
+def create_resource(request: CreateResourceRequest):
+    resource_type = request.resource_type
+    name = _validate_resource_name(request.name, resource_type)
+    if resource_type == "folder" and request.content:
+        raise HTTPException(status_code=400, detail="Folders cannot have initial content")
+    if request.parent_id is not None and not request.parent_id.strip():
+        raise HTTPException(status_code=400, detail="Parent folder ID cannot be empty")
+    location = _resource_location(name, resource_type, request.parent_id)
+    path = _resolve_document_path(location)
+    if path.exists() or path.is_symlink():
+        raise HTTPException(status_code=409, detail="A resource with this name already exists")
+
+    resource_id = f"{resource_type}_{uuid4().hex}"
+    created = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if resource_type == "folder":
+            path.mkdir(exist_ok=False)
+            created = True
+            indexed_content = ""
+        else:
+            with path.open("x", encoding="utf-8", newline="") as stream:
+                created = True
+                stream.write(request.content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            indexed_content = request.content
+        create_resource_record(
+            resource_id, resource_type, name, location, request.parent_id, indexed_content
+        )
+    except ResourceNotFoundError:
+        if created:
+            try:
+                path.rmdir() if resource_type == "folder" else path.unlink(missing_ok=True)
+            except OSError as rollback_error:
+                raise RecoveryRequiredError(
+                    "Resource creation failed and filesystem rollback was incomplete"
+                ) from rollback_error
+        raise HTTPException(status_code=404, detail="Parent folder not found") from None
+    except ResourceRelationshipError as exc:
+        if created:
+            try:
+                path.rmdir() if resource_type == "folder" else path.unlink(missing_ok=True)
+            except OSError as rollback_error:
+                raise RecoveryRequiredError(
+                    "Resource creation failed and filesystem rollback was incomplete"
+                ) from rollback_error
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except Exception as operation_error:
+        if created:
+            try:
+                path.rmdir() if resource_type == "folder" else path.unlink(missing_ok=True)
+            except OSError as rollback_error:
+                raise RecoveryRequiredError(
+                    "Resource creation failed and filesystem rollback was incomplete"
+                ) from rollback_error
+        if isinstance(operation_error, RecoveryRequiredError):
+            raise
+        if isinstance(operation_error, PermissionError):
+            raise HTTPException(status_code=403, detail="Resource storage is not accessible") from None
+        if isinstance(operation_error, FileExistsError):
+            raise HTTPException(status_code=409, detail="A resource with this name already exists") from None
+        if isinstance(operation_error, OSError):
+            raise HTTPException(status_code=500, detail="Resource could not be created") from None
+        raise
+    return {"id": resource_id, "type": resource_type, "name": name, "location": location}
+
+
+def _folder_tree(entry):
+    entry_id, entry_type, name, location, _parent_id, _metadata = entry
+    folder_path = _resolve_document_path(location)
+    if not folder_path.is_dir():
+        raise HTTPException(status_code=404, detail="Folder exists in Index but could not be found in storage")
+    children = get_children(entry_id)
+    result_children = []
+    for child in children:
+        if child[1] == "folder":
+            result_children.append(_folder_tree(child))
+        else:
+            result_children.append({"id": child[0], "type": child[1], "name": child[2], "location": child[3]})
+    return {"id": entry_id, "type": entry_type, "name": name, "location": location, "children": result_children}
+
+
+def read_resource(resource_id: str):
+    entry = get_entry(resource_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    if entry[1] == "folder":
+        return _folder_tree(entry)
+    return read_document(resource_id)
+
+
+def edit_resource(resource_id: str, request: EditResourceRequest):
+    entry = get_entry(resource_id)
+    markdown_types = {"document", "project", "daily_log", "project_daily_log", "handoff"}
+    if entry is None or entry[1] not in markdown_types:
+        raise HTTPException(status_code=404, detail="Markdown resource not found")
+    if not isinstance(request.content, str):
+        raise HTTPException(status_code=400, detail="Markdown content must be text")
+    path = _resolve_document_path(entry[3])
+    state = {"old": None, "written": False}
+    def write_markdown():
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Markdown file could not be found in storage")
+        with path.open("r", encoding="utf-8", newline="") as stream:
+            old = stream.read()
+        state["old"] = old
+        new_content = request.content
+        if request.mode == "append":
+            separator = "" if not old or old.endswith("\n") else "\n"
+            new_content = old + separator + request.content
+        _atomic_write_text(path, new_content)
+        state["written"] = True
+        state["new"] = new_content
+        return old
+    def content_to_index(old_content):
+        if request.mode == "replace":
+            return request.content
+        separator = "" if not old_content or old_content.endswith("\n") else "\n"
+        return old_content + separator + request.content
+    try:
+        update_indexed_document_with_markdown(
+            resource_id, entry[2], content_to_index, write_markdown
+        )
+    except Exception as operation_error:
+        if state["written"]:
+            try:
+                _atomic_write_text(path, state["old"])
+            except Exception as rollback_error:
+                raise RecoveryRequiredError("Markdown edit failed and rollback was incomplete; recovery is required") from rollback_error
+        if isinstance(operation_error, RecoveryRequiredError):
+            raise
+        if isinstance(operation_error, PermissionError):
+            raise HTTPException(status_code=403, detail="Markdown storage is not accessible") from None
+        if isinstance(operation_error, OSError):
+            raise HTTPException(status_code=500, detail="Markdown edit failed") from None
+        raise operation_error
+    return {"id": entry[0], "type": entry[1], "name": entry[2], "location": entry[3], "content": state["new"]}
+
+
+def _relocate_resource(resource_id: str, name: str, parent_id: str | None):
+    entry = get_entry(resource_id)
+    if entry is None or entry[1] not in {"folder", "document"}:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    name = _validate_resource_name(name, entry[1])
+    old_path = _resolve_deletion_path(entry[3])
+    if old_path.is_symlink():
+        raise HTTPException(status_code=403, detail="Resource symlink paths are forbidden")
+    new_location = _resource_location(name, entry[1], parent_id)
+    new_path = _resolve_document_path(new_location)
+    if old_path == new_path:
+        return {"id": entry[0], "type": entry[1], "name": name, "location": entry[3]}
+    if new_path.exists() or new_path.is_symlink():
+        raise HTTPException(status_code=409, detail="A resource with this name already exists")
+    moved = {"value": False}
+    def move_fs():
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(old_path, new_path)
+        moved["value"] = True
+    try:
+        rename_or_move_resource_record(resource_id, name, new_location, parent_id, move_fs)
+    except ResourceNotFoundError:
+        raise HTTPException(status_code=404, detail="Parent folder or resource not found") from None
+    except ResourceRelationshipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    except Exception as operation_error:
+        if moved["value"]:
+            try:
+                os.replace(new_path, old_path)
+            except Exception as rollback_error:
+                raise RecoveryRequiredError("Resource relocation failed and filesystem rollback was incomplete; recovery is required") from rollback_error
+        if isinstance(operation_error, RecoveryRequiredError):
+            raise
+        if isinstance(operation_error, PermissionError):
+            raise HTTPException(status_code=403, detail="Resource storage is not accessible") from None
+        raise HTTPException(status_code=500, detail="Resource could not be relocated") from None
+    return {"id": entry[0], "type": entry[1], "name": name, "location": new_location}
+
+
+def delete_command(resource_id: str):
+    entry = get_entry(resource_id)
+    if entry is not None:
+        return delete_resource(entry[1], resource_id)
+    connection = get_connection()
+    try:
+        task = connection.execute("SELECT 1 FROM tasks WHERE id = ?", (resource_id,)).fetchone()
+    finally:
+        connection.close()
+    if task is not None:
+        return delete_resource("task", resource_id)
+    raise HTTPException(status_code=404, detail="Resource not found")
+
+
 class _StagedResourceFiles:
     def __init__(self):
         self.entry_ids = set()
@@ -768,7 +1071,9 @@ class _StagedResourceFiles:
 
     def finalize(self) -> None:
         for _original_path, staged_path, directory in self._moves:
-            if directory:
+            if staged_path.is_symlink():
+                staged_path.unlink(missing_ok=True)
+            elif directory:
                 shutil.rmtree(staged_path)
             else:
                 staged_path.unlink(missing_ok=True)
@@ -859,6 +1164,54 @@ def _stage_resource_storage(plan):
                 staged.stage(path)
 
             staged.stage(project_directory, directory=True)
+        elif plan["resource_type"] == "folder":
+            root_entry = plan["root_entry"]
+            path = _resolve_deletion_path(root_entry[3])
+            try:
+                if path.resolve() == CORE_STORAGE_ROOT.resolve():
+                    raise ResourceRelationshipError(
+                        "CoreStorage root cannot be deleted"
+                    )
+            except (OSError, RuntimeError):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access to this resource path is forbidden",
+                ) from None
+            if path.is_symlink() or not path.is_dir():
+                raise HTTPException(
+                    status_code=404,
+                    detail="Folder exists in Index but could not be found in storage",
+                )
+            indexed_paths = {os.path.normcase(os.path.abspath(path))}
+            for entry_id in plan["entry_ids"]:
+                if entry_id == root_entry[0]:
+                    continue
+                row = rows_by_id.get(entry_id)
+                if row is None:
+                    continue
+                child_path = _resolve_deletion_path(row[3])
+                if child_path == path or not child_path.is_relative_to(path):
+                    raise ResourceRelationshipError(
+                        "An indexed folder descendant points outside its parent storage"
+                    )
+                if not (child_path.exists() or child_path.is_symlink()):
+                    raise ResourceRelationshipError(
+                        "An indexed folder descendant is missing from storage"
+                    )
+                indexed_paths.add(os.path.normcase(os.path.abspath(child_path)))
+
+            physical_paths = set()
+            for current_root, directories, files in os.walk(path, followlinks=False):
+                physical_paths.update(
+                    os.path.normcase(os.path.abspath(Path(current_root) / child))
+                    for child in directories + files
+                )
+            if physical_paths != indexed_paths - {os.path.normcase(os.path.abspath(path))}:
+                raise ResourceRelationshipError(
+                    "Folder storage contains unindexed resources and cannot be deleted safely"
+                )
+            staged.entry_ids.update(plan["entry_ids"])
+            staged.stage(path, directory=True)
         elif plan["resource_type"] != "task":
             root_entry = plan["root_entry"]
             path = _resolve_deletion_path(root_entry[3])
@@ -890,6 +1243,7 @@ def _stage_resource_storage(plan):
 
 def delete_resource(resource_type: str, resource_id: str):
     supported_types = {
+        "folder",
         "project",
         "task",
         "document",
@@ -1091,11 +1445,6 @@ def root():
     return {"status": "Jarvis Core is running"}
 
 
-@app.post("/projects", response_model=CreateProjectResponse, status_code=200)
-def create_project_endpoint(name: str):
-    return create_project(name)
-
-
 def create_task(project_id: str, request: TaskCreateRequest):
     if not isinstance(project_id, str) or not project_id.strip():
         raise HTTPException(status_code=400, detail="Project ID cannot be empty")
@@ -1233,76 +1582,71 @@ def update_task_status_endpoint(task_id: str, request: TaskStatusUpdateRequest):
     return update_task_status(task_id, request)
 
 
-@app.put(
-    "/projects/{project_id}/context",
-    response_model=ProjectContextResponse,
-    status_code=200,
-)
-def update_project_context_endpoint(
-    project_id: str,
-    request: ProjectContextUpdate,
-):
-    return update_project_context(project_id, request.content)
+# Retained as internal helpers for legacy project/task data and migration tests;
+# these are deliberately not registered as public HTTP routes.
+def create_project_endpoint(name: str):
+    return create_project(name)
 
 
-@app.get(
-    "/projects/{project_id}/context",
-    response_model=ProjectContextResponse,
-    status_code=200,
-)
-def read_project_endpoint(project_id: str):
-    return read_project(project_id)
-
-
-@app.put("/projects/{project_id}/logging")
-def set_project_logging_endpoint(
-    project_id: str,
-    request: ProjectLoggingUpdateRequest,
-):
-    return set_project_logging(project_id, request.enabled)
-
-
-@app.post("/logs", response_model=LogAppendResponse, status_code=200)
-def append_log_endpoint(request: LogAppendRequest):
-    return append_log(request.entry, request.project_id)
-
-
-@app.delete(
-    "/resources",
-    response_model=DeleteResourceResponse,
-    status_code=200,
-)
-def delete_resource_endpoint(request: DeleteResourceRequest):
-    return delete_resource(request.resource_type, request.resource_id)
-
-
-@app.post("/handoffs", response_model=HandoffResponse, status_code=200)
-def save_handoff_endpoint(request: HandoffSaveRequest):
-    return save_handoff(request.title, request.content)
-
-
-@app.get("/read/{document_id}", response_model=ReadDocumentResponse, status_code=200)
 def read(document_id: str):
     return read_document(document_id)
 
 
-@app.get("/find/{name}")
 def find_and_read(name: str):
     try:
         entry = find_document(name)
     except AmbiguousEntryNameError:
-        raise HTTPException(
-            status_code=409,
-            detail="Multiple documents match this name",
-        ) from None
-
+        raise HTTPException(status_code=409, detail="Multiple documents match this name") from None
     if entry is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Document not found in Core Index"
-        )
-
+        raise HTTPException(status_code=404, detail="Document not found in Core Index")
     return read_document(entry[0])
+
+
+def save_handoff_endpoint(request: HandoffSaveRequest):
+    return save_handoff(request.title, request.content)
+
+
+@app.post("/resources", response_model=ResourceResponse, status_code=200)
+def create_resource_endpoint(request: CreateResourceRequest):
+    return create_resource(request)
+
+
+@app.get("/resources/{resource_id}", status_code=200)
+def read_resource_endpoint(resource_id: str):
+    return read_resource(resource_id)
+
+
+@app.put("/resources/{resource_id}", response_model=MarkdownReadResponse, status_code=200)
+def edit_resource_endpoint(resource_id: str, request: EditResourceRequest):
+    return edit_resource(resource_id, request)
+
+
+@app.patch("/resources/{resource_id}/name", response_model=ResourceResponse, status_code=200)
+def rename_resource_endpoint(resource_id: str, request: RenameResourceRequest):
+    entry = get_entry(resource_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    return _relocate_resource(resource_id, request.name, entry[4])
+
+
+@app.patch("/resources/{resource_id}/location", response_model=ResourceResponse, status_code=200)
+def move_resource_endpoint(resource_id: str, request: MoveResourceRequest):
+    entry = get_entry(resource_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Resource not found")
+    return _relocate_resource(resource_id, entry[2], request.parent_id)
+
+
+@app.delete("/resources/{resource_id}", status_code=200)
+def delete_command_endpoint(resource_id: str):
+    return delete_command(resource_id)
+
+
+@app.delete("/resources", include_in_schema=False)
+def obsolete_resource_delete_endpoint():
+    # The create route owns this path, so FastAPI otherwise returns 405 for
+    # the retired body-based deletion interface. Keep it observably absent.
+    raise HTTPException(status_code=404, detail="Not Found")
 
 
 @app.get("/search/{query}", response_model=SearchCoreResponse, status_code=200)
