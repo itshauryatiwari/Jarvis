@@ -97,6 +97,250 @@ class GenericResourceCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(document["id"], [item["id"] for item in result["results"]])
 
+    async def test_nested_resource_tree_rename_move_and_search_persist_after_restart(self):
+        status, destination = await asgi_request(
+            "POST", "/resources", {"resource_type": "folder", "name": "persist-destination"}
+        )
+        self.assertEqual(status, 200)
+        status, source = await asgi_request(
+            "POST", "/resources", {"resource_type": "folder", "name": "persist-source"}
+        )
+        self.assertEqual(status, 200)
+        status, nested = await asgi_request(
+            "POST",
+            "/resources",
+            {
+                "resource_type": "folder",
+                "name": "nested",
+                "parent_id": source["id"],
+            },
+        )
+        self.assertEqual(status, 200)
+        status, deeper = await asgi_request(
+            "POST",
+            "/resources",
+            {
+                "resource_type": "folder",
+                "name": "deeper",
+                "parent_id": nested["id"],
+            },
+        )
+        self.assertEqual(status, 200)
+        status, document = await asgi_request(
+            "POST",
+            "/resources",
+            {
+                "resource_type": "document",
+                "name": "persistent.md",
+                "parent_id": nested["id"],
+                "content": "renamephasecontent",
+            },
+        )
+        self.assertEqual(status, 200)
+        status, deep_document = await asgi_request(
+            "POST",
+            "/resources",
+            {
+                "resource_type": "document",
+                "name": "deep.md",
+                "parent_id": deeper["id"],
+                "content": "deepmovepersistcontent",
+            },
+        )
+        self.assertEqual(status, 200)
+        status, unrelated = await asgi_request(
+            "POST",
+            "/resources",
+            {
+                "resource_type": "document",
+                "name": "unrelated.md",
+                "content": "outside-folder-content",
+            },
+        )
+        self.assertEqual(status, 200)
+
+        async def assert_search_location(query, resource_id, location):
+            search_status, search_result = await asgi_request("GET", f"/search/{query}")
+            self.assertEqual(search_status, 200)
+            matching = [item for item in search_result["results"] if item["id"] == resource_id]
+            self.assertEqual(len(matching), 1)
+            self.assertEqual(matching[0]["location"], location)
+
+        status, renamed = await asgi_request(
+            "PATCH", f"/resources/{source['id']}/name", {"name": "renamed-source"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(renamed["id"], source["id"])
+
+        renamed_source_location = "storage/folders/renamed-source"
+        renamed_nested_location = f"{renamed_source_location}/nested"
+        renamed_deeper_location = f"{renamed_nested_location}/deeper"
+        renamed_document_location = f"{renamed_nested_location}/persistent.md"
+        renamed_deep_document_location = f"{renamed_deeper_location}/deep.md"
+        for resource_id, name, location, parent_id in (
+            (source["id"], "renamed-source", renamed_source_location, None),
+            (nested["id"], "nested", renamed_nested_location, source["id"]),
+            (deeper["id"], "deeper", renamed_deeper_location, nested["id"]),
+            (document["id"], "persistent.md", renamed_document_location, nested["id"]),
+            (deep_document["id"], "deep.md", renamed_deep_document_location, deeper["id"]),
+        ):
+            row = database.get_entry(resource_id)
+            self.assertEqual(row[2:5], (name, location, parent_id))
+            self.assertTrue((self.storage / location).exists())
+
+        self.assertFalse((self.storage / "storage" / "folders" / "persist-source").exists())
+        for query, resource_id, location in (
+            ("nested", nested["id"], renamed_nested_location),
+            ("deeper", deeper["id"], renamed_deeper_location),
+            ("renamephasecontent", document["id"], renamed_document_location),
+            ("deepmovepersistcontent", deep_document["id"], renamed_deep_document_location),
+        ):
+            await assert_search_location(query, resource_id, location)
+
+        status, rename_read = await asgi_request(
+            "GET", f"/resources/{deep_document['id']}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(rename_read["content"], "deepmovepersistcontent")
+
+        status, moved = await asgi_request(
+            "PATCH",
+            f"/resources/{source['id']}/location",
+            {"parent_id": destination["id"]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(moved["id"], source["id"])
+
+        moved_source_location = "storage/folders/persist-destination/renamed-source"
+        moved_nested_location = f"{moved_source_location}/nested"
+        moved_deeper_location = f"{moved_nested_location}/deeper"
+        moved_document_location = f"{moved_nested_location}/persistent.md"
+        moved_deep_document_location = f"{moved_deeper_location}/deep.md"
+        for query, resource_id, location in (
+            ("nested", nested["id"], moved_nested_location),
+            ("deeper", deeper["id"], moved_deeper_location),
+            ("renamephasecontent", document["id"], moved_document_location),
+            ("deepmovepersistcontent", deep_document["id"], moved_deep_document_location),
+        ):
+            await assert_search_location(query, resource_id, location)
+
+        await self.restart_application()
+
+        expected_source_location = moved_source_location
+        expected_nested_location = f"{expected_source_location}/nested"
+        expected_deeper_location = f"{expected_nested_location}/deeper"
+        expected_document_location = f"{expected_nested_location}/persistent.md"
+        expected_deep_document_location = f"{expected_deeper_location}/deep.md"
+        source_entry = database.get_entry(source["id"])
+        nested_entry = database.get_entry(nested["id"])
+        deeper_entry = database.get_entry(deeper["id"])
+        document_entry = database.get_entry(document["id"])
+        deep_document_entry = database.get_entry(deep_document["id"])
+        self.assertEqual(source_entry[2:5], ("renamed-source", expected_source_location, destination["id"]))
+        self.assertEqual(nested_entry[2:5], ("nested", expected_nested_location, source["id"]))
+        self.assertEqual(deeper_entry[2:5], ("deeper", expected_deeper_location, nested["id"]))
+        self.assertEqual(document_entry[2:5], ("persistent.md", expected_document_location, nested["id"]))
+        self.assertEqual(deep_document_entry[2:5], ("deep.md", expected_deep_document_location, deeper["id"]))
+
+        source_path = self.storage / expected_source_location
+        nested_path = self.storage / expected_nested_location
+        deeper_path = self.storage / expected_deeper_location
+        document_path = self.storage / expected_document_location
+        deep_document_path = self.storage / expected_deep_document_location
+        self.assertTrue(source_path.is_dir())
+        self.assertTrue(nested_path.is_dir())
+        self.assertTrue(deeper_path.is_dir())
+        self.assertTrue(document_path.is_file())
+        self.assertTrue(deep_document_path.is_file())
+        self.assertEqual(document_path.read_text(encoding="utf-8"), "renamephasecontent")
+        self.assertEqual(deep_document_path.read_text(encoding="utf-8"), "deepmovepersistcontent")
+        self.assertFalse((self.storage / "storage" / "folders" / "persist-source").exists())
+        self.assertEqual(
+            database.get_entry(unrelated["id"])[2:5],
+            ("unrelated.md", unrelated["location"], None),
+        )
+        self.assertEqual(
+            (self.storage / unrelated["location"]).read_text(encoding="utf-8"),
+            "outside-folder-content",
+        )
+
+        status, tree = await asgi_request("GET", f"/resources/{source['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(tree["id"], source["id"])
+        self.assertEqual(tree["name"], "renamed-source")
+        self.assertEqual(tree["location"], expected_source_location)
+        tree_by_id = {}
+
+        def collect_tree(node):
+            tree_by_id[node["id"]] = node
+            for child in node.get("children", []):
+                collect_tree(child)
+
+        collect_tree(tree)
+        self.assertEqual(tree_by_id[nested["id"]]["location"], expected_nested_location)
+        self.assertEqual(tree_by_id[deeper["id"]]["location"], expected_deeper_location)
+        self.assertEqual(tree_by_id[document["id"]]["location"], expected_document_location)
+        self.assertEqual(
+            tree_by_id[deep_document["id"]]["location"],
+            expected_deep_document_location,
+        )
+        status, read_document = await asgi_request(
+            "GET", f"/resources/{document['id']}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(read_document["content"], "renamephasecontent")
+        status, read_deep_document = await asgi_request(
+            "GET", f"/resources/{deep_document['id']}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(read_deep_document["content"], "deepmovepersistcontent")
+
+        status, search = await asgi_request("GET", "/search/deepmovepersistcontent")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(search["results"]), 1)
+        self.assertEqual(search["results"][0]["id"], deep_document["id"])
+        self.assertEqual(search["results"][0]["location"], expected_deep_document_location)
+
+        status, outside_search = await asgi_request("GET", "/search/outside-folder-content")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in outside_search["results"]], [unrelated["id"]])
+
+    async def test_task_project_relationship_and_status_persist_after_restart(self):
+        project = main.create_project("Restart Persistence Project")
+        status, task = await asgi_request(
+            "POST",
+            f"/projects/{project['id']}/tasks",
+            {"name": "Persist task", "description": "Verify task persistence"},
+        )
+        self.assertEqual(status, 200)
+        status, updated = await asgi_request(
+            "PUT", f"/tasks/{task['id']}/status", {"status": "blocked"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["status"], "blocked")
+
+        await self.restart_application()
+
+        status, tasks = await asgi_request("GET", f"/projects/{project['id']}/tasks")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(
+            tasks[0],
+            {
+                "id": task["id"],
+                "project_id": project["id"],
+                "name": "Persist task",
+                "description": "Verify task persistence",
+                "status": "blocked",
+                "created_at": task["created_at"],
+                "updated_at": updated["updated_at"],
+                "parent_task_id": None,
+                "level": 0,
+            },
+        )
+        self.assertIsNotNone(database.get_project(project["id"]))
+        self.assertEqual(database.get_entry(project["id"])[1], "project")
+
     async def test_rename_move_and_recursive_delete_preserve_unrelated_resources(self):
         _, source = await asgi_request("POST", "/resources", {"resource_type": "folder", "name": "source"})
         _, source_child = await asgi_request("POST", "/resources", {"resource_type": "folder", "name": "inside", "parent_id": source["id"]})

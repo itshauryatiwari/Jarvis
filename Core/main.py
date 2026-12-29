@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 import sqlite3
 
 from fastapi import FastAPI, HTTPException
+from fastapi.openapi.utils import get_openapi
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -191,8 +192,20 @@ class DeleteResourceRequest(BaseModel):
 
 
 class DeleteResourceResponse(BaseModel):
-    resource_type: str
+    resource_type: Literal[
+        "folder",
+        "project",
+        "task",
+        "document",
+        "handoff",
+        "daily_log",
+        "project_daily_log",
+    ]
     resource_id: str
+
+
+class ErrorResponse(BaseModel):
+    detail: str
 
 
 class HandoffResponse(BaseModel):
@@ -241,8 +254,12 @@ class MarkdownReadResponse(ResourceResponse):
     content: str
 
 
+class FolderTreeItemResponse(ResourceResponse):
+    children: list["FolderTreeItemResponse"] | None = None
+
+
 class FolderReadResponse(ResourceResponse):
-    children: list[ResourceResponse]
+    children: list[FolderTreeItemResponse]
 
 
 class DeleteCommandRequest(BaseModel):
@@ -1552,7 +1569,11 @@ def list_project_tasks(project_id: str):
     ]
 
 
-@app.get("/projects/{project_id}/tasks")
+@app.get(
+    "/projects/{project_id}/tasks",
+    response_model=list[TaskResponse],
+    status_code=200,
+)
 def list_project_tasks_endpoint(project_id: str):
     return list_project_tasks(project_id)
 
@@ -1611,7 +1632,16 @@ def create_resource_endpoint(request: CreateResourceRequest):
     return create_resource(request)
 
 
-@app.get("/resources/{resource_id}", status_code=200)
+@app.get(
+    "/resources/{resource_id}",
+    response_model=MarkdownReadResponse | FolderReadResponse,
+    response_model_exclude_none=True,
+    status_code=200,
+    responses={
+        403: {"model": ErrorResponse, "description": "Access to the resource is forbidden"},
+        404: {"model": ErrorResponse, "description": "Resource not found"},
+    },
+)
 def read_resource_endpoint(resource_id: str):
     return read_resource(resource_id)
 
@@ -1637,7 +1667,18 @@ def move_resource_endpoint(resource_id: str, request: MoveResourceRequest):
     return _relocate_resource(resource_id, entry[2], request.parent_id)
 
 
-@app.delete("/resources/{resource_id}", status_code=200)
+@app.delete(
+    "/resources/{resource_id}",
+    response_model=DeleteResourceResponse,
+    status_code=200,
+    responses={
+        400: {"model": ErrorResponse, "description": "Invalid resource identifier or type"},
+        403: {"model": ErrorResponse, "description": "Resource storage is inaccessible"},
+        404: {"model": ErrorResponse, "description": "Resource not found"},
+        409: {"model": ErrorResponse, "description": "Deletion conflicts with resource relationships or protected storage"},
+        500: {"model": ErrorResponse, "description": "Deletion failed or recovery is required"},
+    },
+)
 def delete_command_endpoint(resource_id: str):
     return delete_command(resource_id)
 
@@ -1673,3 +1714,37 @@ def search(query: str):
             for result in results
         ]
     }
+
+
+def _openapi_with_runtime_validation_contract():
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        openapi_version=app.openapi_version,
+        routes=app.routes,
+    )
+    validation_error_response = {
+        "description": "Invalid request parameters",
+        "content": {
+            "application/json": {
+                "schema": {"$ref": "#/components/schemas/ErrorResponse"}
+            }
+        },
+    }
+    for path_item in schema["paths"].values():
+        for operation in path_item.values():
+            if not isinstance(operation, dict) or "responses" not in operation:
+                continue
+            if operation["responses"].pop("422", None) is not None:
+                operation["responses"].setdefault(
+                    "400", validation_error_response
+                )
+
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = _openapi_with_runtime_validation_contract
